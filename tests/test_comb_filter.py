@@ -469,3 +469,155 @@ def test_stage2_judge_model_and_thinking_configuration():
     assert panel.model == "gemini-3.8-flash"
     assert panel.thinking_budget >= 2048
 
+
+def test_stage1_and_stage2_image_extension_parity():
+    """Verifies Stage 1 and Stage 2 accept identical image extensions including .heic/.heif/.gif/.tif."""
+    extractor = Stage1Extractor()
+    panel = Stage2JudgePanel()
+    for ext in (".png", ".jpg", ".jpeg", ".webp", ".tiff", ".tif", ".bmp", ".heic", ".heif", ".gif"):
+        sample_path = f"scan{ext}"
+        assert extractor._is_image_file(sample_path) is True
+        assert panel._is_image_file(sample_path) is True
+    assert panel._is_image_file("report.pdf") is False
+
+
+@pytest.mark.parametrize(
+    "bad_bbox",
+    [
+        (0.6, 0.6, 0.2, 0.2),                 # Inverted
+        (0.2, 0.2, 0.2, 0.5),                 # Zero height
+        (0.1, 0.5, 0.4, 0.5),                 # Zero width
+        (float("nan"), 0.1, 0.5, 0.5),        # NaN
+        (0.1, 0.1, float("inf"), 0.5),        # Inf
+        (1.2, 0.1, 1.5, 0.5),                 # Out of [0, 1]
+        (0.1, 0.2, 0.3),                      # Wrong length
+    ],
+)
+def test_crop_field_roi_and_prepare_payload_reject_malformed_bbox(bad_bbox):
+    img = np.full((100, 100, 3), 255, dtype=np.uint8)
+    with pytest.raises(ValueError):
+        crop_field_roi(img, bad_bbox, padding_px=0)
+    with pytest.raises(ValueError):
+        prepare_crop_payload(img, bad_bbox)
+
+
+def test_comb_filter_accepts_2d_grayscale_numpy_arrays():
+    gray = np.full((100, 100), 255, dtype=np.uint8)
+    # Draw thin vertical tick and curved stroke
+    gray[20:45, 50:52] = 40
+    gray[40:60, 20:35] = 30
+
+    ticks_cleaned = suppress_vertical_ticks(gray, min_tick_height=7, max_tick_width=2)
+    assert ticks_cleaned.shape == (100, 100, 3)
+
+    comb_cleaned = suppress_comb_lines(gray)
+    assert comb_cleaned.shape == (100, 100, 3)
+
+    png_bytes = prepare_crop_payload(gray, (0.1, 0.1, 0.9, 0.9))
+    assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_auto_detect_comb_rois_detects_bottom_edge_row():
+    """Comb row extending to the bottom row (r == h - 1) must still be emitted."""
+    img = np.full((400, 800, 3), 255, dtype=np.uint8)
+    # Comb row touching bottom edge: rows 375..400 (height=25, within [15, 48])
+    img[398:400, 200:520] = [40, 40, 40]
+    for x in range(200, 521, 40):
+        img[375:400, x:x + 2] = [40, 40, 40]
+
+    rois = auto_detect_comb_rois(img, min_width_ratio=0.08)
+    assert len(rois) == 1
+    ymin, xmin, ymax, xmax = rois[0]
+    assert ymax == pytest.approx(1.0)
+    assert ymin < ymax
+
+
+def test_prepare_crop_payload_defaults_to_3_percent_padding():
+    """Default prepare_crop_payload uses 3% padding_ratio rather than fixed 15px."""
+    img = np.full((200, 100, 3), 255, dtype=np.uint8)
+    png_bytes = prepare_crop_payload(img, (0.2, 0.1, 0.4, 0.5))
+    with Image.open(io.BytesIO(png_bytes)) as decoded:
+        # H=200*0.2 + 2*(200*0.03) = 52; W=100*0.4 + 2*(100*0.03) = 46
+        assert decoded.size == (46, 52)
+
+
+def test_stage2_multi_comb_auto_rois_assigns_distinct_rois_and_tracks_exec_time(tmp_path):
+    """Multiple comb fields without explicit bounding_box get distinct auto_rois and exec_time includes audits."""
+    img_path = tmp_path / "two_combs.png"
+    img = np.full((600, 800, 3), 255, dtype=np.uint8)
+    # Two distinct comb rows
+    for base_y in (180, 380):
+        img[base_y + 20:base_y + 22, 200:560] = [40, 40, 40]
+        for x in range(200, 561, 45):
+            img[base_y:base_y + 20, x:x + 2] = [40, 40, 40]
+    Image.fromarray(img).save(img_path, format="PNG")
+
+    rubric = RubricSpec(
+        rubric_version="1.0",
+        document_type="MultiCombForm",
+        extraction_criteria=[
+            FieldExtractionCriteria(
+                field_name="comb_1",
+                field_type="segmented_comb_box",
+                bounding_box=None,
+                syntactic_rules=SyntacticRule(),
+                semantic_grounding_rules=SemanticGroundingRule(),
+            ),
+            FieldExtractionCriteria(
+                field_name="comb_2",
+                field_type="segmented_comb_box",
+                bounding_box=None,
+                syntactic_rules=SyntacticRule(),
+                semantic_grounding_rules=SemanticGroundingRule(),
+            ),
+            FieldExtractionCriteria(
+                field_name="comb_3_no_roi",
+                field_type="segmented_comb_box",
+                bounding_box=None,
+                syntactic_rules=SyntacticRule(),
+                semantic_grounding_rules=SemanticGroundingRule(),
+            ),
+        ],
+    )
+    candidate = {"comb_1": "AAA", "comb_2": "BBB", "comb_3_no_roi": "CCC"}
+
+    captured_crops = []
+
+    async def fake_generate(**kwargs):
+        if kwargs.get("document_b64"):
+            await asyncio.sleep(0.05)
+            captured_crops.append(kwargs["document_b64"])
+            return {"audit_verdict": "CONFIRMED", "final_verified_text": "OK", "forensic_notes": "ok"}
+        return {
+            "evaluations": [
+                {
+                    "field_name": fn,
+                    "syntactic_check": "PASS",
+                    "grounding_check": "PASS",
+                    "verdict": "PASS",
+                    "failure_mode": "NONE",
+                    "justification": "ok",
+                }
+                for fn in candidate
+            ]
+        }
+
+    mock_client = MagicMock()
+    mock_client.generate_content_async = AsyncMock(side_effect=fake_generate)
+
+    panel = Stage2JudgePanel(client=mock_client)
+    report = asyncio.run(
+        panel.evaluate_single_judge(
+            judge_idx=0,
+            document_path=str(img_path),
+            rubric=rubric,
+            candidate_extraction=candidate,
+        )
+    )
+
+    # Exactly 2 crops audited (for the 2 detected ROIs); 3rd field does NOT reuse auto_rois[0]
+    assert len(captured_crops) == 2
+    assert mock_client.generate_content_async.call_count == 3
+    # exec_time must include the two 0.05s comb audit awaits
+    assert report.execution_time_seconds >= 0.09
+

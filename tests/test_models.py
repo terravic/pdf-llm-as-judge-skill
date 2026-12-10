@@ -71,3 +71,122 @@ def test_judge_evaluation_failure_deserialization():
     assert je.verdict == CheckResult.FAIL
     assert je.failure_mode == "DIGIT_TRANSPOSITION"
     assert je.proposed_correction == "987-65-4320"
+
+
+def test_type_hints_resolve_without_name_error():
+    from typing import get_type_hints
+
+    syn_hints = get_type_hints(SyntacticRule)
+    crit_hints = get_type_hints(FieldExtractionCriteria)
+    assert "bounding_box" in syn_hints
+    assert "bounding_box" in crit_hints
+
+
+def test_models_handle_null_and_non_dict_inputs():
+    with pytest.raises(ValueError):
+        RubricSpec.from_dict([])  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        FieldExtractionCriteria.from_dict("bad")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        JudgeEvaluation.from_dict("bad")  # type: ignore[arg-type]
+
+    rubric = RubricSpec.from_dict({
+        "rubric_version": None,
+        "document_type": None,
+        "extraction_criteria": None,
+    })
+    assert rubric.rubric_version == "1.0"
+    assert rubric.document_type == "Document"
+    assert rubric.extraction_criteria == []
+
+    crit = FieldExtractionCriteria.from_dict({
+        "field_name": "notes",
+        "syntactic_rules": None,
+        "semantic_grounding_rules": None,
+    })
+    assert crit.field_name == "notes"
+    assert crit.syntactic_rules.required is True
+    assert crit.semantic_grounding_rules.failure_modes == []
+
+
+def test_judge_evaluation_strips_whitespace_and_enforces_check_consistency():
+    je_ws = JudgeEvaluation.from_dict({
+        "field_name": "patient_name",
+        "syntactic_check": " pass ",
+        "grounding_check": " PASS\n",
+        "verdict": "  PASS  ",
+        "failure_mode": " NONE ",
+        "justification": "Ok",
+    })
+    assert je_ws.syntactic_check == CheckResult.PASS
+    assert je_ws.grounding_check == CheckResult.PASS
+    assert je_ws.verdict == CheckResult.PASS
+    assert je_ws.failure_mode == "NONE"
+
+    # Fail closed if verdict claims PASS while syntactic or grounding check failed
+    je_syn_fail = JudgeEvaluation.from_dict({
+        "field_name": "dob",
+        "syntactic_check": "FAIL",
+        "grounding_check": "PASS",
+        "verdict": "PASS",
+    })
+    assert je_syn_fail.verdict == CheckResult.FAIL
+
+    je_gnd_fail = JudgeEvaluation.from_dict({
+        "field_name": "dob",
+        "syntactic_check": "PASS",
+        "grounding_check": "FAIL",
+        "verdict": "PASS",
+    })
+    assert je_gnd_fail.verdict == CheckResult.FAIL
+
+
+def test_syntactic_rule_preserves_enum_values_and_value_range():
+    cancer_rubric_path = os.path.join(
+        os.path.dirname(__file__),
+        "../samples/rubric_spec_cancer_screening_lab_report.json",
+    )
+    rubric = RubricSpec.from_json_file(cancer_rubric_path)
+
+    status_crit = rubric.get_field_criteria("cancer_signal_status")
+    assert status_crit is not None
+    assert status_crit.syntactic_rules.enum_values == [
+        "SIGNAL DETECTED",
+        "NO SIGNAL DETECTED",
+        "INDETERMINATE",
+    ]
+
+    prob_crit = rubric.get_field_criteria("primary_origin_probability")
+    assert prob_crit is not None
+    assert prob_crit.syntactic_rules.value_range == {"min": 0.0, "max": 1.0}
+
+
+def test_rubric_spec_from_utf8_bom_file(tmp_path):
+    bom_file = tmp_path / "rubric_bom.json"
+    payload = {
+        "rubric_version": "1.0",
+        "document_type": "BOM_Form",
+        "extraction_criteria": [
+            {
+                "field_name": "id",
+                "syntactic_rules": {"required": True, "type": "string"},
+                "semantic_grounding_rules": {"source_section": "HEADER"},
+            }
+        ],
+    }
+    bom_file.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8"))
+
+    rubric = RubricSpec.from_json_file(str(bom_file))
+    assert rubric.document_type == "BOM_Form"
+    assert len(rubric.extraction_criteria) == 1
+
+
+def test_exception_detail_uses_dissent_reasons():
+    from dataclasses import fields
+    from pdf_consensus_evaluator.models import ExceptionDetail
+
+    field_names = {f.name for f in fields(ExceptionDetail)}
+    assert "dissent_reasons" in field_names
+    assert "justifications" not in field_names

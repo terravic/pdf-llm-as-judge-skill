@@ -8,12 +8,19 @@ import json
 import logging
 import os
 import re
+import shutil
+import subprocess
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import requests
 
 logger = logging.getLogger("pdf_consensus_evaluator.client")
+
+_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]*$")
+_LOCATION_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class GeminiClient:
@@ -29,20 +36,59 @@ class GeminiClient:
         max_retries: int = 3,
         backoff_factor: float = 2.0,
     ):
-        self.api_key = (
-            api_key
-            or os.environ.get("GEMINI_API_KEY")
-            or os.environ.get("GOOGLE_API_KEY")
-            or os.environ.get("CLOUD_ML_API_KEY")
+        if max_retries < 1:
+            raise ValueError(f"max_retries must be >= 1, got {max_retries}")
+        if timeout <= 0:
+            raise ValueError(f"timeout must be > 0, got {timeout}")
+
+        if api_key is not None:
+            if not isinstance(api_key, str) or not api_key.strip():
+                raise ValueError("Explicit api_key must be a non-empty string.")
+            self.api_key: Optional[str] = api_key.strip()
+        else:
+            self.api_key = None
+            for env_var in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "CLOUD_ML_API_KEY"):
+                val = (os.environ.get(env_var) or "").strip()
+                if val:
+                    self.api_key = val
+                    break
+
+        if base_url is not None:
+            raw_base_url = base_url.strip() if isinstance(base_url, str) else ""
+            if not raw_base_url:
+                raise ValueError("Explicit base_url must be a non-empty http:// or https:// URL.")
+        else:
+            raw_base_url = (os.environ.get("GEMINI_API_BASE_URL") or "").strip() or self.DEFAULT_BASE_URL
+
+        parsed_base = urlparse(raw_base_url)
+        if parsed_base.scheme not in ("http", "https") or not parsed_base.netloc:
+            raise ValueError(
+                f"Invalid base_url (expected http:// or https:// URL): {raw_base_url!r}"
+            )
+        self.base_url = raw_base_url.rstrip("/")
+
+        self.location = (
+            (os.environ.get("GOOGLE_CLOUD_LOCATION") or "").strip()
+            or (os.environ.get("VERTEX_LOCATION") or "").strip()
+            or "us-central1"
         )
-        self.oauth_token = (
-            os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN")
-            or os.environ.get("ACCESS_TOKEN")
-            or self._resolve_access_token()
-        )
-        self.project_id = self._resolve_project_id()
-        self.location = os.environ.get("GOOGLE_CLOUD_LOCATION") or os.environ.get("VERTEX_LOCATION", "us-central1")
-        self.base_url = base_url or os.environ.get("GEMINI_API_BASE_URL") or self.DEFAULT_BASE_URL
+
+        # Only resolve ambient ADC/gcloud credentials when API key auth is not selected
+        if self.api_key:
+            self.oauth_token: Optional[str] = None
+            self.project_id: Optional[str] = None
+        else:
+            self.oauth_token = (
+                (os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN") or "").strip()
+                or (os.environ.get("ACCESS_TOKEN") or "").strip()
+                or self._resolve_access_token()
+            )
+            self.project_id = (
+                (os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+                or (os.environ.get("VERTEX_PROJECT") or "").strip()
+                or self._resolve_project_id()
+            )
+
         self.timeout = timeout
         self.max_retries = max_retries
         self.backoff_factor = backoff_factor
@@ -52,20 +98,24 @@ class GeminiClient:
         try:
             import google.auth
             import google.auth.transport.requests
+
             credentials, _ = google.auth.default(
                 scopes=["https://www.googleapis.com/auth/cloud-platform"]
             )
             auth_req = google.auth.transport.requests.Request()
             credentials.refresh(auth_req)
-            return credentials.token
+            if credentials.token:
+                return credentials.token
         except Exception:
             pass
 
-        # Fallback to credentials helper if available in environment
+        gcloud_bin = shutil.which("gcloud")
+        if not gcloud_bin:
+            return None
+
         try:
-            import subprocess
             result = subprocess.run(
-                ["gcloud", "auth", "print-access-token"],
+                [gcloud_bin, "auth", "print-access-token"],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -79,12 +129,16 @@ class GeminiClient:
 
     def _resolve_project_id(self) -> Optional[str]:
         """Attempts to dynamically obtain the Cloud Project ID."""
-        project = os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("VERTEX_PROJECT")
+        project = (
+            (os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+            or (os.environ.get("VERTEX_PROJECT") or "").strip()
+        )
         if project:
             return project
 
         try:
             import google.auth
+
             _, default_project = google.auth.default(
                 scopes=["https://www.googleapis.com/auth/cloud-platform"]
             )
@@ -93,10 +147,13 @@ class GeminiClient:
         except Exception:
             pass
 
+        gcloud_bin = shutil.which("gcloud")
+        if not gcloud_bin:
+            return None
+
         try:
-            import subprocess
             result = subprocess.run(
-                ["gcloud", "config", "get-value", "project"],
+                [gcloud_bin, "config", "get-value", "project"],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -117,6 +174,9 @@ class GeminiClient:
         ".heic": "image/heic",
         ".heif": "image/heif",
         ".gif": "image/gif",
+        ".tif": "image/tiff",
+        ".tiff": "image/tiff",
+        ".bmp": "image/bmp",
     }
 
     @classmethod
@@ -126,6 +186,7 @@ class GeminiClient:
         if ext in cls.SUPPORTED_MIME_TYPES:
             return cls.SUPPORTED_MIME_TYPES[ext]
         import mimetypes
+
         guessed, _ = mimetypes.guess_type(file_path)
         if guessed:
             return guessed
@@ -135,6 +196,8 @@ class GeminiClient:
         """Encodes document (PDF or image) file to base64 string and returns (base64_data, mime_type)."""
         if not os.path.exists(document_path):
             raise FileNotFoundError(f"Document file not found at path: {document_path}")
+        if not os.path.isfile(document_path):
+            raise IsADirectoryError(f"Document path is not a regular file: {document_path}")
         if not mime_type:
             mime_type = self.detect_mime_type(document_path)
         with open(document_path, "rb") as f:
@@ -148,28 +211,35 @@ class GeminiClient:
 
     def _build_endpoint_and_headers(self, model: str) -> Tuple[str, Dict[str, str]]:
         """Constructs the appropriate API endpoint URL and authentication headers."""
+        cleaned_model = (model or "").strip()
+        if cleaned_model.startswith("models/"):
+            cleaned_model = cleaned_model[len("models/") :]
+        if not cleaned_model or not _MODEL_ID_RE.fullmatch(cleaned_model):
+            raise ValueError(f"Invalid model identifier: {model!r}")
+
         headers = {"Content-Type": "application/json"}
 
-        # Cloud endpoint if project_id is configured
-        if self.project_id:
-            endpoint = (
-                f"https://{self.location}-aiplatform.googleapis.com/v1/projects/"
-                f"{self.project_id}/locations/{self.location}/publishers/google/models/{model}:generateContent"
-            )
-            if self.oauth_token:
-                headers["Authorization"] = f"Bearer {self.oauth_token}"
-            elif self.api_key:
-                headers["x-goog-api-key"] = self.api_key
-            return endpoint, headers
-
-        # Direct API key / OAuth endpoint
+        # API key takes explicit precedence over ambient Vertex/ADC settings
         if self.api_key:
-            endpoint = f"{self.base_url}/{model}:generateContent?key={self.api_key}"
+            endpoint = f"{self.base_url}/{cleaned_model}:generateContent"
             headers["x-goog-api-key"] = self.api_key
             return endpoint, headers
 
+        # Vertex AI OAuth endpoint when project_id and OAuth token are configured
+        if self.project_id and self.oauth_token:
+            if not _PROJECT_ID_RE.fullmatch(self.project_id):
+                raise ValueError(f"Invalid Cloud project ID: {self.project_id!r}")
+            if not _LOCATION_RE.fullmatch(self.location):
+                raise ValueError(f"Invalid Cloud location: {self.location!r}")
+            endpoint = (
+                f"https://{self.location}-aiplatform.googleapis.com/v1/projects/"
+                f"{self.project_id}/locations/{self.location}/publishers/google/models/{cleaned_model}:generateContent"
+            )
+            headers["Authorization"] = f"Bearer {self.oauth_token}"
+            return endpoint, headers
+
         if self.oauth_token:
-            endpoint = f"{self.base_url}/{model}:generateContent"
+            endpoint = f"{self.base_url}/{cleaned_model}:generateContent"
             headers["Authorization"] = f"Bearer {self.oauth_token}"
             return endpoint, headers
 
@@ -246,7 +316,7 @@ class GeminiClient:
                 "parts": [{"text": system_instruction}]
             }
 
-        last_error = None
+        last_error: Optional[Exception] = None
         for attempt in range(1, self.max_retries + 1):
             try:
                 response = requests.post(
@@ -258,24 +328,39 @@ class GeminiClient:
 
                 if response.status_code == 200:
                     data = response.json()
+                    if not isinstance(data, dict):
+                        raise ValueError(
+                            f"Expected JSON object in Gemini API response, got {type(data).__name__}"
+                        )
                     candidates = data.get("candidates", [])
                     if not candidates:
                         raise ValueError("No candidates returned from Gemini API response.")
                     content_parts = candidates[0].get("content", {}).get("parts", [])
-                    text = "".join([p.get("text", "") for p in content_parts])
+                    text = "".join(
+                        p.get("text", "") for p in content_parts if isinstance(p, dict)
+                    )
+                    if not response_json:
+                        return {"text": text}
                     return self._clean_and_parse_json(text)
-                
+
+                body_snippet = str(getattr(response, "text", ""))[:300]
                 if response.status_code in (429, 500, 502, 503, 504):
+                    last_error = RuntimeError(
+                        f"HTTP {response.status_code}: {body_snippet}"
+                    )
                     logger.warning(
                         "Gemini API returned status %d (attempt %d/%d). Retrying...",
                         response.status_code,
                         attempt,
                         self.max_retries,
                     )
-                    time.sleep(self.backoff_factor ** attempt)
+                    if attempt < self.max_retries:
+                        time.sleep(self.backoff_factor ** attempt)
                     continue
-                
-                response.raise_for_status()
+
+                raise RuntimeError(
+                    f"Non-retryable Gemini API HTTP {response.status_code}: {body_snippet}"
+                )
 
             except (requests.RequestException, ValueError) as err:
                 last_error = err
@@ -323,10 +408,31 @@ class GeminiClient:
         )
 
     def _clean_and_parse_json(self, raw_text: str) -> Dict[str, Any]:
-        """Strips markdown code blocks if present and parses JSON safely."""
+        """Strips optional markdown fences or preamble and parses a JSON object safely."""
         text = raw_text.strip()
-        if text.startswith("```"):
-            text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.MULTILINE)
-            text = re.sub(r"\s*```$", "", text, flags=re.MULTILINE)
-            text = text.strip()
-        return json.loads(text)
+        parsed: Any = None
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            candidate = text
+            if candidate.startswith("```"):
+                candidate = re.sub(r"\A```(?:json)?\s*\n?", "", candidate)
+                candidate = re.sub(r"\n?\s*```\Z", "", candidate).strip()
+            else:
+                fence_match = re.search(r"```(?:json)?\s*\n?([\s\S]*)\n?\s*```", candidate)
+                if fence_match:
+                    candidate = fence_match.group(1).strip()
+
+            try:
+                parsed = json.loads(candidate)
+            except json.JSONDecodeError:
+                brace_idx = text.find("{")
+                if brace_idx == -1:
+                    raise
+                parsed, _ = json.JSONDecoder().raw_decode(text, brace_idx)
+
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                f"Expected JSON object (dict) from Gemini response, got {type(parsed).__name__}"
+            )
+        return parsed

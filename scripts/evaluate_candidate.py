@@ -1,7 +1,6 @@
 """Evaluation-only script running 5x Judge Panel and Consensus Engine on candidate JSON."""
 
 import argparse
-import json
 import logging
 import os
 import sys
@@ -11,11 +10,16 @@ from pathlib import Path
 root_dir = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(root_dir))
 
+from pdf_consensus_evaluator.cli import (
+    load_candidate_json,
+    resolve_dashboard_path,
+    validate_cli_args,
+)
 from pdf_consensus_evaluator.models import RubricSpec
 from pdf_consensus_evaluator.pipeline import ExtractionConsensusPipeline
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Evaluate Candidate Extraction against Source Document/PDF and Rubric using 5x Judge Panel"
     )
@@ -66,75 +70,85 @@ def parse_args():
         default=5,
         help="Number of concurrent judges (default: 5)",
     )
+    parser.add_argument(
+        "--min-pass-ratio",
+        type=float,
+        default=0.8,
+        help="Minimum agreement ratio for auto-accept (default: 0.8)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main():
-    args = parse_args()
+def main(argv=None):
+    args = parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="[%(asctime)s] [%(levelname)s] %(message)s",
     )
     logger = logging.getLogger("evaluate_candidate")
 
-    if not os.path.exists(args.document):
-        logger.error("Document file not found: %s", args.document)
-        return 1
-    if not os.path.exists(args.rubric):
-        logger.error("Rubric file not found: %s", args.rubric)
-        return 1
-    if not os.path.exists(args.candidate_json):
-        logger.error("Candidate JSON file not found: %s", args.candidate_json)
+    if not validate_cli_args(args, logger):
         return 1
 
-    rubric = RubricSpec.from_json_file(args.rubric)
-    with open(args.candidate_json, "r", encoding="utf-8") as f:
-        candidate_data = json.load(f)
+    try:
+        rubric = RubricSpec.from_json_file(args.rubric)
+    except Exception as e:
+        logger.error("Failed to parse rubric file: %s", e)
+        return 1
 
-    pipeline = ExtractionConsensusPipeline(
-        api_key=args.api_key,
-        judge_model=args.judge_model,
-        thinking_budget=args.thinking_budget,
-        num_judges=args.num_judges,
-    )
+    try:
+        candidate_data = load_candidate_json(args.candidate_json)
+    except Exception as e:
+        logger.error("Failed to parse candidate JSON file: %s", e)
+        return 1
 
-    report = pipeline.run(
-        document_path=args.document,
-        rubric=rubric,
-        candidate_extraction=candidate_data,
-    )
+    try:
+        pipeline = ExtractionConsensusPipeline(
+            api_key=args.api_key,
+            judge_model=args.judge_model,
+            thinking_budget=args.thinking_budget,
+            num_judges=args.num_judges,
+            min_pass_ratio=args.min_pass_ratio,
+        )
+        report = pipeline.run(
+            document_path=args.document,
+            rubric=rubric,
+            candidate_extraction=candidate_data,
+        )
+    except Exception as e:
+        logger.error("Pipeline execution failed: %s", e, exc_info=args.verbose)
+        return 1
 
     json_str = report.to_json(indent=2)
     if args.output:
-        os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-        with open(args.output, "w", encoding="utf-8") as f:
-            f.write(json_str)
-        logger.info("Evaluation report saved to: %s", args.output)
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+            with open(args.output, "w", encoding="utf-8") as f:
+                f.write(json_str)
+            logger.info("Evaluation report saved to: %s", args.output)
+        except Exception as e:
+            logger.error("Failed to write output report: %s", e)
+            return 1
     else:
         print(json_str)
 
-    dashboard_path = None
-    if not args.no_dashboard:
-        if args.dashboard:
-            dashboard_path = args.dashboard
-        elif args.output:
-            if args.output.endswith(".json"):
-                dashboard_path = args.output[:-5] + "_dashboard.html"
-            else:
-                dashboard_path = f"{args.output}_dashboard.html"
-        else:
-            dashboard_path = "dashboard.html"
-
+    dashboard_path = resolve_dashboard_path(args)
     if dashboard_path:
-        from pdf_consensus_evaluator.dashboard_generator import generate_dashboard_html
-        generate_dashboard_html(
-            report=report,
-            document_path=args.document,
-            rubric=rubric,
-            output_html_path=dashboard_path,
-        )
-        logger.info("Interactive UI Dashboard saved to: %s", dashboard_path)
+        try:
+            from pdf_consensus_evaluator.dashboard_generator import generate_dashboard_html
+
+            generate_dashboard_html(
+                report=report,
+                document_path=args.document,
+                rubric=rubric,
+                output_html_path=dashboard_path,
+                api_key=args.api_key,
+            )
+            logger.info("Interactive UI Dashboard saved to: %s", dashboard_path)
+        except Exception as e:
+            logger.error("Failed to generate dashboard HTML: %s", e)
+            return 1
 
     return 0
 

@@ -20,12 +20,27 @@ import base64
 import html
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from pdf_consensus_evaluator.models import PipelineReport, RubricSpec
+
+_SAFE_IMAGE_MIMES = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+    "image/tiff",
+    "image/heic",
+    "image/heif",
+})
+
+_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]*$")
+_LOCATION_RE = re.compile(r"^[A-Za-z0-9-]+$")
 
 DEFAULT_FALLBACK_MODELS = [
     "gemini-3.8-flash",
@@ -78,6 +93,7 @@ def _detect_host_system_theme() -> str:
 def _discover_available_models(
     active_models: Optional[List[str]] = None,
     allow_network: Optional[bool] = None,
+    api_key: Optional[str] = None,
 ) -> List[str]:
     """Discovers generateContent-capable Gemini models available to active credentials."""
     ordered: List[str] = []
@@ -102,21 +118,14 @@ def _discover_available_models(
             import requests
             from pdf_consensus_evaluator.gemini_client import GeminiClient
 
-            client = GeminiClient()
+            client = GeminiClient(api_key=api_key)
             discovered: List[str] = []
 
-            if client.api_key or client.oauth_token:
-                headers: Dict[str, str] = {}
+            # Match GeminiClient auth precedence: API key -> Vertex OAuth -> Direct OAuth
+            if client.api_key:
                 sep = "&" if "?" in client.base_url else "?"
                 url = f"{client.base_url}{sep}pageSize=100"
-                if client.api_key:
-                    url = f"{url}&key={client.api_key}"
-                    headers["x-goog-api-key"] = client.api_key
-                elif client.oauth_token:
-                    headers["Authorization"] = f"Bearer {client.oauth_token}"
-                    if client.project_id:
-                        headers["x-goog-user-project"] = client.project_id
-
+                headers = {"x-goog-api-key": client.api_key}
                 resp = requests.get(url, headers=headers, timeout=2.0)
                 if resp.status_code == 200:
                     payload = resp.json()
@@ -125,8 +134,12 @@ def _discover_available_models(
                         methods = item.get("supportedGenerationMethods") or []
                         if ("generateContent" in methods or not methods) and "gemini" in name.lower():
                             discovered.append(name)
-
-            if not discovered and client.project_id and client.oauth_token:
+            elif (
+                client.project_id
+                and client.oauth_token
+                and _PROJECT_ID_RE.fullmatch(client.project_id)
+                and _LOCATION_RE.fullmatch(client.location)
+            ):
                 v_url = (
                     f"https://{client.location}-aiplatform.googleapis.com/v1beta1/"
                     f"publishers/google/models?pageSize=100"
@@ -142,6 +155,18 @@ def _discover_available_models(
                         name = str(item.get("name", ""))
                         if "gemini" in name.lower():
                             discovered.append(name)
+            elif client.oauth_token:
+                sep = "&" if "?" in client.base_url else "?"
+                url = f"{client.base_url}{sep}pageSize=100"
+                headers = {"Authorization": f"Bearer {client.oauth_token}"}
+                resp = requests.get(url, headers=headers, timeout=2.0)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    for item in payload.get("models") or []:
+                        name = str(item.get("name", ""))
+                        methods = item.get("supportedGenerationMethods") or []
+                        if ("generateContent" in methods or not methods) and "gemini" in name.lower():
+                            discovered.append(name)
 
             for d in sorted(set(discovered), reverse=True):
                 _add(d)
@@ -156,7 +181,14 @@ def _discover_available_models(
 
 def _safe_json_for_script(obj: Any) -> str:
     """Serializes Python data to JSON safe for inline <script> embedding."""
-    return json.dumps(obj, default=str).replace("</", "<\\/")
+    return (
+        json.dumps(obj, default=str)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def generate_dashboard_html(
@@ -165,6 +197,7 @@ def generate_dashboard_html(
     rubric: Optional[RubricSpec] = None,
     output_html_path: Optional[str] = None,
     pdf_path: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> str:
     """Generates a self-contained, DESIGN.md-compliant interactive HTML Dashboard."""
     target_path = document_path or pdf_path
@@ -180,7 +213,7 @@ def generate_dashboard_html(
         except ValueError:
             doc_path_hint = target_path
 
-    if target_path and os.path.exists(target_path):
+    if target_path and os.path.isfile(target_path):
         from pdf_consensus_evaluator.gemini_client import GeminiClient
 
         mime_type = GeminiClient.detect_mime_type(target_path)
@@ -211,6 +244,8 @@ def generate_dashboard_html(
                         "format_regex": c.syntactic_rules.format_regex,
                         "masking_allowed": c.syntactic_rules.masking_allowed,
                         "expected_subfields": c.syntactic_rules.expected_subfields,
+                        "enum_values": c.syntactic_rules.enum_values,
+                        "value_range": c.syntactic_rules.value_range,
                     },
                     "semantic_grounding_rules": {
                         "source_section": c.semantic_grounding_rules.source_section,
@@ -228,7 +263,8 @@ def generate_dashboard_html(
         active_models=[
             str(report_data.get("extractor_model") or "gemini-3.8-flash"),
             str(report_data.get("judge_model") or "gemini-3.8-flash"),
-        ]
+        ],
+        api_key=api_key,
     )
 
     html_content = _build_html_template(
@@ -353,6 +389,14 @@ def _render_rubric_rows_html(rubric: Dict[str, Any], report: Dict[str, Any]) -> 
         if syn.get("expected_subfields"):
             subs = ", ".join(html.escape(str(s)) for s in syn["expected_subfields"])
             constraints.append(f"[{subs}]")
+        if syn.get("enum_values"):
+            enums = ", ".join(html.escape(str(v)) for v in syn["enum_values"])
+            constraints.append(f"enum:[{enums}]")
+        if isinstance(syn.get("value_range"), dict):
+            vr = syn["value_range"]
+            constraints.append(
+                f"range:[{html.escape(str(vr.get('min', '')))}..{html.escape(str(vr.get('max', '')))}]"
+            )
         if c.get("field_type"):
             constraints.append(html.escape(str(c["field_type"])))
         if c.get("bounding_box"):
@@ -380,10 +424,24 @@ def _render_rubric_rows_html(rubric: Dict[str, Any], report: Dict[str, Any]) -> 
     return "\n".join(rows)
 
 
+def _find_judge_field_eval(jr: Optional[Dict[str, Any]], field_name: str) -> Optional[Dict[str, Any]]:
+    """Finds field evaluation in a judge report, failing closed on duplicates."""
+    if not jr or not jr.get("evaluations"):
+        return None
+    matches = [ev for ev in jr["evaluations"] if ev.get("field_name") == field_name]
+    if not matches:
+        return None
+    for ev in matches:
+        if str(ev.get("verdict", "FAIL")).strip().upper() != "PASS":
+            return ev
+    return matches[0]
+
+
 def _render_judge_matrix_table_html(report: Dict[str, Any], requested_judges: int) -> str:
     consensus = report.get("consensus_breakdown") or {}
     judge_reports = report.get("judge_reports") or []
-    num_cols = max(int(requested_judges or 5), len(judge_reports), 1)
+    req = int(requested_judges) if requested_judges is not None else 5
+    num_cols = max(req, len(judge_reports), 1)
 
     header_Judge_ths = "".join(
         f'<th class="mono-th">Judge #{j}</th>' for j in range(1, num_cols + 1)
@@ -414,17 +472,12 @@ def _render_judge_matrix_table_html(report: Dict[str, Any], requested_judges: in
         for j in range(1, num_cols + 1):
             jid = f"judge_{j}"
             jr = next((r for r in judge_reports if r.get("judge_id") == jid), None)
-            fe = None
-            if jr and jr.get("evaluations"):
-                fe = next(
-                    (ev for ev in jr["evaluations"] if ev.get("field_name") == field_name),
-                    None,
-                )
+            fe = _find_judge_field_eval(jr, field_name)
 
             if fe:
-                verdict = str(fe.get("verdict", "PASS")).upper()
-                syn = str(fe.get("syntactic_check", "PASS")).upper()
-                gnd = str(fe.get("grounding_check", "PASS")).upper()
+                verdict = str(fe.get("verdict", "FAIL")).strip().upper()
+                syn = str(fe.get("syntactic_check", "FAIL")).strip().upper()
+                gnd = str(fe.get("grounding_check", "FAIL")).strip().upper()
                 fm = str(fe.get("failure_mode", "NONE"))
                 just = str(fe.get("justification", ""))
                 if not primary_note and just:
@@ -438,21 +491,22 @@ def _render_judge_matrix_table_html(report: Dict[str, Any], requested_judges: in
                 fm = "QUORUM_ERR"
                 if not primary_note:
                     primary_note = str(jr.get("error", ""))
-            else:
-                ag = int(c.get("agreement_count", num_cols))
-                is_pass = j <= ag
-                verdict = "PASS" if is_pass else "FAIL"
-                syn = verdict
-                gnd = verdict
-                fm = "NONE" if is_pass else "DISSENT"
+            elif jr is not None:
+                verdict = "FAIL"
+                syn = "--"
+                gnd = "--"
+                fm = "MISSING_VALUE"
                 if not primary_note:
-                    primary_note = (
-                        "Verified against source document."
-                        if is_pass
-                        else "Dissenting check failure."
-                    )
+                    primary_note = f"[{jid}] Field omitted from judge output."
+            else:
+                verdict = "N/A"
+                syn = "--"
+                gnd = "--"
+                fm = "NO_REPORT"
+                if not primary_note:
+                    primary_note = "No individual judge report recorded."
 
-            cls = _status_token_class(verdict if verdict != "ERR" else "FAIL")
+            cls = _status_token_class("FAIL" if verdict == "ERR" else verdict)
             sub = (
                 f"S:{syn[0]} G:{gnd[0]}"
                 if syn in ("PASS", "FAIL") and gnd in ("PASS", "FAIL")
@@ -533,6 +587,7 @@ def _render_exceptions_ledger_html(report: Dict[str, Any]) -> str:
         )
         dissent = exc.get("dissent_reasons") or exc.get("justifications") or []
         dissent_html = "".join(f"<li>{html.escape(str(d))}</li>" for d in dissent)
+        dissent_list_html = f'<ul class="ledger-list">{dissent_html}</ul>' if dissent_html else ""
         corr = exc.get("proposed_corrections") or []
         corr_html = ""
         if corr:
@@ -552,7 +607,7 @@ def _render_exceptions_ledger_html(report: Dict[str, Any]) -> str:
             f'<div class="ledger-meta"><span>Failure Modes:</span> {fm_str}</div>'
             f'<div class="ledger-meta"><span>Routing:</span> <span class="mono-cell">{routing}</span></div>'
             f"{corr_html}"
-            f'{f"<ul class=ledger-list>{dissent_html}</ul>" if dissent_html else ""}'
+            f"{dissent_list_html}"
             f"</div>"
         )
     return "\n".join(items)
@@ -609,7 +664,13 @@ def _build_html_template(
     system_theme: str,
     available_models: List[str],
 ) -> str:
-    is_image = mime_type.startswith("image/")
+    normalized_mime = str(mime_type or "").strip().lower()
+    safe_mime = (
+        normalized_mime
+        if (normalized_mime in _SAFE_IMAGE_MIMES or normalized_mime == "application/pdf")
+        else "application/octet-stream"
+    )
+    is_image = safe_mime in _SAFE_IMAGE_MIMES
 
     extractor_model = html.escape(str(report.get("extractor_model") or "gemini-3.8-flash"))
     judge_model = html.escape(str(report.get("judge_model") or "gemini-3.8-flash"))
@@ -617,8 +678,10 @@ def _build_html_template(
         report.get("thinking_budget") if report.get("thinking_budget") is not None else 2048
     )
     quorum = report.get("quorum_metadata") or {}
-    requested_judges = int(quorum.get("requested_judges", 5))
-    successful_judges = int(quorum.get("successful_judges", requested_judges))
+    req_raw = quorum.get("requested_judges")
+    requested_judges = int(req_raw) if req_raw is not None else 5
+    succ_raw = quorum.get("successful_judges")
+    successful_judges = int(succ_raw) if succ_raw is not None else requested_judges
     document_type = html.escape(str(report.get("document_type", "Document")))
     rubric_version = html.escape(str(report.get("rubric_version", "1.0")))
     raw_ts = str(report.get("timestamp", ""))
@@ -638,14 +701,14 @@ def _build_html_template(
         "1. Image &amp; Rubric Inspector" if is_image else "1. PDF &amp; Rubric Inspector"
     )
     viewer_header_title = (
-        f"Multimodal Source Image Viewer ({html.escape(mime_type)})"
+        f"Multimodal Source Image Viewer ({html.escape(safe_mime)})"
         if is_image
         else "Multimodal Source PDF Viewer"
     )
     modality_display = (
-        f"Multimodal Inline Image ({html.escape(mime_type)})"
+        f"Multimodal Inline Image ({html.escape(safe_mime)})"
         if is_image
-        else "Multimodal Inline PDF (application/pdf)"
+        else f"Multimodal Inline PDF ({html.escape(safe_mime)})"
     )
 
     rubric_rows_html = _render_rubric_rows_html(rubric, report)
@@ -674,15 +737,25 @@ def _build_html_template(
     )
     exceptions_count = len(report.get("exceptions") or [])
 
-    img_src = f"data:{mime_type};base64,{doc_b64}" if (is_image and doc_b64) else ""
-    pdf_src = f"data:application/pdf;base64,{doc_b64}" if ((not is_image) and doc_b64) else ""
+    safe_b64 = html.escape(doc_b64, quote=True) if doc_b64 else ""
+    img_src = (
+        f"data:{html.escape(safe_mime, quote=True)};base64,{safe_b64}"
+        if (is_image and safe_b64)
+        else ""
+    )
+    pdf_src = (
+        f"data:application/pdf;base64,{safe_b64}"
+        if (safe_mime == "application/pdf" and safe_b64)
+        else ""
+    )
+    show_pdf = safe_mime == "application/pdf" and bool(safe_b64)
 
     bundle_json = _safe_json_for_script(
         {
             "report": report,
             "rubric": rubric,
             "doc_b64": doc_b64,
-            "mime_type": mime_type,
+            "mime_type": safe_mime,
             "doc_filename": doc_filename,
             "doc_path_hint": doc_path_hint,
             "system_theme": system_theme,
@@ -714,10 +787,10 @@ def _build_html_template(
         "__MODALITY_DISPLAY__": modality_display,
         "__CRITERIA_COUNT__": str(criteria_count),
         "__EXCEPTIONS_COUNT__": str(exceptions_count),
-        "__PDF_CONTROLS_STYLE__": "display: none;" if is_image else "display: inline-flex;",
-        "__IMG_WRAPPER_STYLE__": "display: flex;" if (is_image and doc_b64) else "display: none;",
-        "__PDF_WRAPPER_STYLE__": "display: flex;" if ((not is_image) and doc_b64) else "display: none;",
-        "__EMPTY_DOC_STYLE__": "display: none;" if doc_b64 else "display: flex;",
+        "__PDF_CONTROLS_STYLE__": "display: inline-flex;" if show_pdf else "display: none;",
+        "__IMG_WRAPPER_STYLE__": "display: flex;" if (is_image and safe_b64) else "display: none;",
+        "__PDF_WRAPPER_STYLE__": "display: flex;" if show_pdf else "display: none;",
+        "__EMPTY_DOC_STYLE__": "display: none;" if (show_pdf or (is_image and safe_b64)) else "display: flex;",
         "__IMG_SRC__": img_src,
         "__PDF_SRC__": pdf_src,
         "__RUBRIC_ROWS_HTML__": rubric_rows_html,
@@ -732,8 +805,9 @@ def _build_html_template(
         "__BUNDLE_JSON__": bundle_json,
     }
 
-    for key, val in replacements.items():
-        template = template.replace(key, val)
+    # Single-pass regex substitution prevents cross-token placeholder injection
+    pattern = re.compile("|".join(re.escape(k) for k in replacements))
+    template = pattern.sub(lambda m: replacements[m.group(0)], template)
 
     return template
 
@@ -1749,7 +1823,7 @@ _HTML_SHELL = r"""<!DOCTYPE html>
     </div>
 
     <div class="topbar-controls">
-      <input type="file" id="load-files-input" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.json" style="display: none;" />
+      <input type="file" id="load-files-input" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.tif,.tiff,.bmp,.heic,.heif,.json" style="display: none;" />
       <button type="button" class="ctrl-btn" id="load-files-btn" title="Load a new PDF/Image document, Evaluation Report JSON, or Rubric JSON">
         Load Run / PDF
       </button>
@@ -2290,7 +2364,18 @@ __DATALIST_OPTIONS_HTML__
         }
       };
 
-      /* Utility Escaping */
+      /* Utility Escaping & Safe Helpers */
+      const SAFE_IMAGE_MIMES = new Set([
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "image/bmp",
+        "image/tiff",
+        "image/heic",
+        "image/heif"
+      ]);
+
       function escHtml(val) {
         return String(val ?? "")
           .replace(/&/g, "&amp;")
@@ -2298,6 +2383,38 @@ __DATALIST_OPTIONS_HTML__
           .replace(/>/g, "&gt;")
           .replace(/"/g, "&quot;")
           .replace(/'/g, "&#39;");
+      }
+
+      function shellQuote(val) {
+        const s = String(val ?? "");
+        if (s === "") return "''";
+        if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s)) return s;
+        return `'${s.replace(/'/g, "'\\''")}'`;
+      }
+
+      function findJudgeFieldEval(jr, fieldName) {
+        if (!jr || !Array.isArray(jr.evaluations)) return null;
+        const matches = jr.evaluations.filter((ev) => ev && ev.field_name === fieldName);
+        if (matches.length === 0) return null;
+        const failing = matches.find((ev) => String(ev.verdict || "FAIL").trim().toUpperCase() !== "PASS");
+        return failing || matches[0];
+      }
+
+      function resolveSafeSameOriginUrl(rawUrl) {
+        if (!rawUrl || typeof rawUrl !== "string") return null;
+        const trimmed = rawUrl.trim();
+        if (!trimmed) return null;
+        if (window.location.protocol !== "http:" && window.location.protocol !== "https:") {
+          return null;
+        }
+        try {
+          const parsed = new URL(trimmed, window.location.href);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+          if (parsed.origin !== window.location.origin) return null;
+          return parsed.href;
+        } catch (_) {
+          return null;
+        }
       }
 
       function hexToRgb(hex) {
@@ -2573,7 +2690,9 @@ __DATALIST_OPTIONS_HTML__
       }
 
       function refreshDocumentViewer(resetPage = false) {
-        const isImg = (STATE.mimeType || "").startsWith("image/");
+        const normalizedMime = String(STATE.mimeType || "").trim().toLowerCase();
+        const isImg = SAFE_IMAGE_MIMES.has(normalizedMime);
+        const isPdf = normalizedMime === "application/pdf";
         const pdfControls = document.getElementById("pdf-page-controls");
         const pdfWrap = document.getElementById("pdf-stage-wrapper");
         const pdfEmbed = document.getElementById("pdf-embed-frame");
@@ -2595,16 +2714,16 @@ __DATALIST_OPTIONS_HTML__
         }
         if (viewerTitle) {
           viewerTitle.textContent = isImg
-            ? `Multimodal Source Image Viewer (${STATE.mimeType})`
+            ? `Multimodal Source Image Viewer (${normalizedMime})`
             : "Multimodal Source PDF Viewer";
         }
         if (viewerSub) {
           viewerSub.textContent = STATE.docFilename
-            ? `${STATE.docFilename} | ${STATE.mimeType}`
-            : `Source visual grounding (${STATE.mimeType})`;
+            ? `${STATE.docFilename} | ${normalizedMime || "application/octet-stream"}`
+            : `Source visual grounding (${normalizedMime || "application/octet-stream"})`;
         }
 
-        if (!STATE.docB64) {
+        if (!STATE.docB64 || (!isImg && !isPdf)) {
           if (pdfControls) pdfControls.style.display = "none";
           if (pdfWrap) pdfWrap.style.display = "none";
           if (pdfEmbed) pdfEmbed.style.display = "none";
@@ -2621,7 +2740,7 @@ __DATALIST_OPTIONS_HTML__
           if (pdfEmbed) pdfEmbed.style.display = "none";
           if (imgWrap) imgWrap.style.display = "flex";
           if (imgEl) {
-            imgEl.src = `data:${STATE.mimeType};base64,${STATE.docB64}`;
+            imgEl.src = `data:${normalizedMime};base64,${STATE.docB64}`;
             imgEl.style.transform = `scale(${STATE.image.scale})`;
           }
           return;
@@ -2815,7 +2934,7 @@ __DATALIST_OPTIONS_HTML__
         const judgeReports = STATE.report.judge_reports || [];
         const jid = `judge_${judgeIdx}`;
         const jr = judgeReports.find((r) => r.judge_id === jid);
-        const fe = jr?.evaluations?.find((ev) => ev.field_name === fieldName);
+        const fe = findJudgeFieldEval(jr, fieldName);
         const c = (STATE.report.consensus_breakdown || {})[fieldName] || {};
 
         titleEl.textContent = `${fieldName} | Judge #${judgeIdx}`;
@@ -2828,8 +2947,11 @@ __DATALIST_OPTIONS_HTML__
         } else if (jr?.error) {
           bodyEl.textContent = ` -- Quorum error: ${jr.error}`;
           metaEl.textContent = "Error";
+        } else if (jr) {
+          bodyEl.textContent = " -- [FAIL | Mode:MISSING_VALUE] Field omitted from judge output.";
+          metaEl.textContent = jr.model_name || STATE.report.judge_model || "";
         } else {
-          bodyEl.textContent = ` -- Consensus status: ${c.status || "N/A"} (${c.agreement_ratio || ""})`;
+          bodyEl.textContent = ` -- No individual judge report recorded. Consensus status: ${c.status || "N/A"} (${c.agreement_ratio || ""})`;
           metaEl.textContent = STATE.report.judge_model || "";
         }
       }
@@ -2841,8 +2963,9 @@ __DATALIST_OPTIONS_HTML__
         const consensus = STATE.report.consensus_breakdown || {};
         const fields = Object.keys(consensus);
         const judgeReports = STATE.report.judge_reports || [];
+        const reqRaw = STATE.report.quorum_metadata?.requested_judges;
         const reqJudges = Math.max(
-          Number(STATE.report.quorum_metadata?.requested_judges || 5),
+          Number(reqRaw ?? 5),
           judgeReports.length,
           1
         );
@@ -2871,41 +2994,48 @@ __DATALIST_OPTIONS_HTML__
 
         const rowsSvg = fields.map((fn, rIdx) => {
           const y = topPad + rIdx * rowH;
-          const c = consensus[fn] || {};
+          let passCount = 0;
           let failCount = 0;
           let cellsSvg = "";
 
           for (let j = 1; j <= reqJudges; j++) {
             const jr = judgeReports.find((r) => r.judge_id === `judge_${j}`);
-            const fe = jr?.evaluations?.find((ev) => ev.field_name === fn);
-            let verdict = "PASS";
+            const fe = findJudgeFieldEval(jr, fn);
+            let verdict = "N/A";
             let partial = false;
+            let glyph = "-";
             if (fe) {
-              verdict = String(fe.verdict || "PASS").toUpperCase();
-              partial = (String(fe.syntactic_check).toUpperCase() !== String(fe.grounding_check).toUpperCase());
+              verdict = String(fe.verdict || "FAIL").trim().toUpperCase();
+              partial = (String(fe.syntactic_check).trim().toUpperCase() !== String(fe.grounding_check).trim().toUpperCase());
+              glyph = verdict === "PASS" ? "P" : "F";
             } else if (jr?.error) {
+              verdict = "ERR";
+              glyph = "E";
+            } else if (jr) {
               verdict = "FAIL";
-            } else {
-              const ag = Number(c.agreement_count ?? reqJudges);
-              verdict = j <= ag ? "PASS" : "FAIL";
+              glyph = "M";
             }
 
-            if (verdict !== "PASS") failCount++;
+            if (verdict === "PASS") passCount++;
+            else if (verdict !== "N/A") failCount++;
+
             const x = leftPad + (j - 1) * colW;
             const fill = verdict === "PASS"
               ? PALETTE.emerald
-              : (partial ? PALETTE.amber : PALETTE.rose);
-            const fillAlpha = verdict === "PASS" ? "0.82" : "0.92";
+              : (verdict === "N/A" ? tok.grid : (partial ? PALETTE.amber : PALETTE.rose));
+            const fillAlpha = verdict === "PASS" ? "0.82" : (verdict === "N/A" ? "0.7" : "0.92");
+            const textFill = verdict === "N/A" ? tok.textSecondary : "#FFFFFF";
 
             cellsSvg += `
               <g class="hm-cell" data-field="${escHtml(fn)}" data-judge="${j}" style="cursor:pointer;">
                 <rect x="${(x + 2).toFixed(1)}" y="${y + 2}" width="${Math.max(8, colW - 4).toFixed(1)}" height="${rowH - 4}" rx="3" fill="${fill}" fill-opacity="${fillAlpha}" stroke="${tok.border}" stroke-width="0.75" />
-                <text x="${(x + colW / 2).toFixed(1)}" y="${y + 14}" text-anchor="middle" fill="#FFFFFF" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600">${verdict === "PASS" ? "P" : "F"}</text>
+                <text x="${(x + colW / 2).toFixed(1)}" y="${y + 14}" text-anchor="middle" fill="${textFill}" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600">${glyph}</text>
               </g>
             `;
           }
 
-          const dissentIntensity = reqJudges > 0 ? failCount / reqJudges : 0;
+          const evaluatedCols = passCount + failCount;
+          const dissentIntensity = evaluatedCols > 0 ? failCount / evaluatedCols : 0;
           const rampFill = heatmapRampColor(dissentIntensity);
           const dx = leftPad + reqJudges * colW + 4;
           const textColor = dissentIntensity > 0.35 ? "#FFFFFF" : tok.textPrimary;
@@ -2916,7 +3046,7 @@ __DATALIST_OPTIONS_HTML__
             ${cellsSvg}
             <rect x="${dx.toFixed(1)}" y="${y + 2}" width="48" height="${rowH - 4}" rx="3" fill="${rampFill}" stroke="${tok.border}" stroke-width="0.75" />
             <text x="${(dx + 24).toFixed(1)}" y="${y + 14}" text-anchor="middle" fill="${textColor}" font-family="IBM Plex Mono, monospace" font-size="9">${Math.round(dissentIntensity * 100)}%</text>
-            <text x="${W - 6}" y="${y + 14}" text-anchor="end" fill="${tok.textSecondary}" font-family="IBM Plex Mono, monospace" font-size="9.5">${reqJudges - failCount}/${reqJudges}</text>
+            <text x="${W - 6}" y="${y + 14}" text-anchor="end" fill="${tok.textSecondary}" font-family="IBM Plex Mono, monospace" font-size="9.5">${passCount}/${evaluatedCols}</text>
           `;
         }).join("");
 
@@ -2939,8 +3069,9 @@ __DATALIST_OPTIONS_HTML__
         if (!container) return;
 
         const judgeReports = STATE.report.judge_reports || [];
+        const reqRaw = STATE.report.quorum_metadata?.requested_judges;
         const reqJudges = Math.max(
-          Number(STATE.report.quorum_metadata?.requested_judges || 5),
+          Number(reqRaw ?? 5),
           judgeReports.length,
           1
         );
@@ -2951,16 +3082,20 @@ __DATALIST_OPTIONS_HTML__
         const rows = [];
         for (let j = 1; j <= reqJudges; j++) {
           const jr = judgeReports.find((r) => r.judge_id === `judge_${j}`);
-          const secs = Number(jr?.execution_time_seconds || 0);
+          const secs = Number(jr?.execution_time_seconds ?? 0);
           let passes = 0;
-          if (jr?.evaluations && jr.evaluations.length > 0) {
-            passes = jr.evaluations.filter((e) => String(e.verdict).toUpperCase() === "PASS").length;
-          } else if (!jr?.error) {
-            fields.forEach((fn) => {
-              if (j <= Number(consensus[fn]?.agreement_count ?? reqJudges)) passes++;
-            });
+          if (jr && !jr.error && Array.isArray(jr.evaluations) && jr.evaluations.length > 0) {
+            if (fields.length > 0) {
+              fields.forEach((fn) => {
+                const fe = findJudgeFieldEval(jr, fn);
+                if (fe && String(fe.verdict || "").trim().toUpperCase() === "PASS") passes++;
+              });
+            } else {
+              passes = jr.evaluations.filter((e) => String(e.verdict).trim().toUpperCase() === "PASS").length;
+            }
           }
-          const passPct = fields.length > 0 ? (passes / fields.length) * 100 : 0;
+          const denom = fields.length > 0 ? fields.length : (jr?.evaluations?.length || 0);
+          const passPct = denom > 0 ? (passes / denom) * 100 : 0;
           rows.push({ label: `judge_${j}`, secs, passPct, hasErr: Boolean(jr?.error) });
         }
 
@@ -3044,10 +3179,10 @@ __DATALIST_OPTIONS_HTML__
 
         const rowsSvg = entries.map(([fn, c], idx) => {
           const y = topPad + idx * rowH;
-          const total = Math.max(1, Number(c.total_judges || 5));
-          const count = Number(c.agreement_count || 0);
-          const pct = Math.max(0, Math.min(100, (count / total) * 100));
-          const bw = Math.max(2, (pct / 100) * plotW);
+          const total = Number(c.total_judges ?? 0);
+          const count = Number(c.agreement_count ?? 0);
+          const pct = total > 0 ? Math.max(0, Math.min(100, (count / total) * 100)) : 0;
+          const bw = total > 0 ? Math.max(2, (pct / 100) * plotW) : 0;
           const color = statusColorHex(c.status);
           const shortFn = fn.length > 24 ? `${fn.slice(0, 23)}...` : fn;
           return `
@@ -3075,7 +3210,7 @@ __DATALIST_OPTIONS_HTML__
         const criteria = STATE.rubric?.extraction_criteria || [];
         const judgeReports = STATE.report.judge_reports || [];
         const numJudges = Math.max(
-          Number(STATE.report.quorum_metadata?.requested_judges || 5),
+          Number(STATE.report.quorum_metadata?.requested_judges ?? 5),
           judgeReports.length,
           1
         );
@@ -3353,8 +3488,8 @@ __DATALIST_OPTIONS_HTML__
         const docArg = STATE.docPathHint || STATE.docFilename || "<PATH_TO_DOCUMENT>";
         const rubArg = inferRubricPathHint();
 
-        const agentCmd = `/pdf-llm-as-judge ${docArg} ${rubArg} --extractor-model ${extModel} --judge-model ${jdgModel} --thinking-budget ${thkBudget} --num-judges ${numJudges}`;
-        const cliCmd = `python3 scripts/run_pipeline.py --document ${docArg} --rubric ${rubArg} --output output/extraction_report.json --dashboard dashboard.html --extractor-model ${extModel} --judge-model ${jdgModel} --thinking-budget ${thkBudget} --num-judges ${numJudges}`;
+        const agentCmd = `/pdf-llm-as-judge ${shellQuote(docArg)} ${shellQuote(rubArg)} --extractor-model ${shellQuote(extModel)} --judge-model ${shellQuote(jdgModel)} --thinking-budget ${thkBudget} --num-judges ${numJudges}`;
+        const cliCmd = `python3 scripts/run_pipeline.py --document ${shellQuote(docArg)} --rubric ${shellQuote(rubArg)} --output output/extraction_report.json --dashboard dashboard.html --extractor-model ${shellQuote(extModel)} --judge-model ${shellQuote(jdgModel)} --thinking-budget ${thkBudget} --num-judges ${numJudges}`;
 
         return { agentCmd, cliCmd };
       }
@@ -3418,7 +3553,7 @@ __DATALIST_OPTIONS_HTML__
         const r = STATE.report || {};
         const rub = STATE.rubric || {};
         const quorum = r.quorum_metadata || {};
-        const reqJudges = Number(quorum.requested_judges || 5);
+        const reqJudges = Number(quorum.requested_judges ?? 5);
         const succJudges = Number(quorum.successful_judges ?? reqJudges);
         const extractorModel = r.extractor_model || "gemini-3.8-flash";
         const judgeModel = r.judge_model || "gemini-3.8-flash";
@@ -3546,9 +3681,13 @@ __DATALIST_OPTIONS_HTML__
               const parts = [`${escHtml(syn.type || "string")} | ${syn.required === false ? "opt" : "req"}`];
               if (syn.format_regex) parts.push(`/${escHtml(syn.format_regex)}/`);
               if (Array.isArray(syn.expected_subfields)) parts.push(`[${syn.expected_subfields.map(escHtml).join(", ")}]`);
+              if (Array.isArray(syn.enum_values)) parts.push(`enum:[${syn.enum_values.map(escHtml).join(", ")}]`);
+              if (syn.value_range && typeof syn.value_range === "object") {
+                parts.push(`range:[${escHtml(syn.value_range.min ?? "")}..${escHtml(syn.value_range.max ?? "")}]`);
+              }
               if (c.field_type || syn.field_type) parts.push(escHtml(c.field_type || syn.field_type));
               const bbox = c.bounding_box || syn.bounding_box;
-              if (Array.isArray(bbox)) parts.push(`roi:[${bbox.join(", ")}]`);
+              if (Array.isArray(bbox)) parts.push(`roi:[${bbox.map(escHtml).join(", ")}]`);
               const fms = (sem.failure_modes || []).map((fm) => `<span class="fm-token">${escHtml(fm)}</span>`).join(" ");
               return `
                 <tr>
@@ -3585,12 +3724,12 @@ __DATALIST_OPTIONS_HTML__
                 const jCells = Array.from({ length: cols }, (_, idx) => {
                   const j = idx + 1;
                   const jr = judgeReports.find((rep) => rep.judge_id === `judge_${j}`);
-                  const fe = jr?.evaluations?.find((ev) => ev.field_name === fn);
-                  let verdict = "PASS", sub = "S:P G:P";
+                  const fe = findJudgeFieldEval(jr, fn);
+                  let verdict = "N/A", sub = "NO_REPORT";
                   if (fe) {
-                    verdict = String(fe.verdict || "PASS").toUpperCase();
-                    const s = String(fe.syntactic_check || "PASS").toUpperCase();
-                    const g = String(fe.grounding_check || "PASS").toUpperCase();
+                    verdict = String(fe.verdict || "FAIL").trim().toUpperCase();
+                    const s = String(fe.syntactic_check || "FAIL").trim().toUpperCase();
+                    const g = String(fe.grounding_check || "FAIL").trim().toUpperCase();
                     sub = `S:${s[0]} G:${g[0]}`;
                     if (!note && fe.justification) note = fe.justification;
                     if (verdict !== "PASS" && fe.justification) note = `[judge_${j}] ${fe.justification}`;
@@ -3598,10 +3737,12 @@ __DATALIST_OPTIONS_HTML__
                     verdict = "ERR";
                     sub = "QUORUM_ERR";
                     if (!note) note = jr.error;
-                  } else {
-                    const isPass = j <= Number(c.agreement_count ?? cols);
-                    verdict = isPass ? "PASS" : "FAIL";
-                    sub = isPass ? "S:P G:P" : "DISSENT";
+                  } else if (jr) {
+                    verdict = "FAIL";
+                    sub = "MISSING_VALUE";
+                    if (!note) note = `[judge_${j}] Field omitted from judge output.`;
+                  } else if (!note) {
+                    note = "No individual judge report recorded.";
                   }
                   const cls = statusPillClass(verdict === "ERR" ? "FAIL" : verdict);
                   return `<td class="mono-cell judge-verdict-cell" data-field="${escHtml(fn)}" data-judge="${j}"><span class="status-pill ${cls}">${escHtml(verdict)}</span><span class="verdict-sub">${escHtml(sub)}</span></td>`;
@@ -3679,7 +3820,8 @@ __DATALIST_OPTIONS_HTML__
         let docChanged = false;
 
         if (patch.report && typeof patch.report === "object") {
-          STATE.report = { ...STATE.report, ...patch.report };
+          STATE.report = patch.mergeReport ? { ...STATE.report, ...patch.report } : { ...patch.report };
+          STATE.selectedCell = null;
         }
         if (patch.rubric && typeof patch.rubric === "object") {
           STATE.rubric = patch.rubric;
@@ -3728,7 +3870,12 @@ __DATALIST_OPTIONS_HTML__
         if (lower.endsWith(".png")) return "image/png";
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
         if (lower.endsWith(".webp")) return "image/webp";
-        return "application/pdf";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".tif") || lower.endsWith(".tiff")) return "image/tiff";
+        if (lower.endsWith(".bmp")) return "image/bmp";
+        if (lower.endsWith(".heic")) return "image/heic";
+        if (lower.endsWith(".heif")) return "image/heif";
+        return "application/octet-stream";
       }
 
       function handleUserFiles(fileList) {
@@ -3748,14 +3895,26 @@ __DATALIST_OPTIONS_HTML__
                 } else if (parsed && (parsed.consensus_breakdown || parsed.candidate_extraction || parsed.audit_trail)) {
                   window.updateDashboardState({ report: parsed });
                   if (statusInd) statusInd.textContent = `Loaded Report: ${file.name}`;
-                } else if (parsed && typeof parsed === "object") {
+                } else if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
                   const keys = Object.keys(parsed);
                   window.updateDashboardState({
                     report: {
-                      ...STATE.report,
                       document_type: file.name.replace(/\.json$/i, ""),
+                      rubric_version: STATE.report.rubric_version || "1.0",
+                      extractor_model: STATE.report.extractor_model || "gemini-3.8-flash",
+                      judge_model: STATE.report.judge_model || "gemini-3.8-flash",
+                      thinking_budget: STATE.report.thinking_budget ?? 2048,
                       total_fields: keys.length,
-                      candidate_extraction: parsed
+                      accepted_field_count: 0,
+                      contested_field_count: 0,
+                      rejected_field_count: 0,
+                      quorum_metadata: { requested_judges: 0, successful_judges: 0, quorum_degraded: false, judge_errors: [] },
+                      candidate_extraction: parsed,
+                      accepted_payload: {},
+                      consensus_breakdown: {},
+                      exceptions: [],
+                      audit_trail: [],
+                      judge_reports: []
                     }
                   });
                   if (statusInd) statusInd.textContent = `Loaded Candidate JSON: ${file.name}`;
@@ -3809,27 +3968,36 @@ __DATALIST_OPTIONS_HTML__
         }
       });
 
-      /* Optional HTTP Server-Sent Events (SSE) & Query Report Loader */
+      /* Optional HTTP Server-Sent Events (SSE) & Query Report Loader (same-origin only) */
       function initLiveStreamIfAvailable() {
         const params = new URLSearchParams(window.location.search);
-        const reportUrl = params.get("report");
+        const rawReportUrl = params.get("report");
         const sseParam = params.get("sse");
         const statusInd = document.getElementById("live-status-indicator");
 
-        if (reportUrl) {
-          fetch(reportUrl)
-            .then((r) => (r.ok ? r.json() : null))
-            .then((data) => {
-              if (data) window.updateDashboardState(data.report ? data : { report: data });
-            })
-            .catch(() => {});
+        if (rawReportUrl) {
+          const safeReportUrl = resolveSafeSameOriginUrl(rawReportUrl);
+          if (safeReportUrl) {
+            fetch(safeReportUrl)
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data) => {
+                if (data) window.updateDashboardState(data.report ? data : { report: data });
+              })
+              .catch(() => {});
+          } else {
+            console.warn("Blocked unsafe cross-origin or non-HTTP report URL:", rawReportUrl);
+          }
         }
 
         const isHttp = window.location.protocol === "http:" || window.location.protocol === "https:";
-        const sseUrl = sseParam === "off" ? null : (sseParam || (isHttp ? "/events" : null));
-        if (sseUrl && typeof EventSource !== "undefined") {
+        const rawSseUrl = sseParam === "off" ? null : (sseParam || (isHttp ? "/events" : null));
+        const safeSseUrl = rawSseUrl ? resolveSafeSameOriginUrl(rawSseUrl) : null;
+        if (rawSseUrl && !safeSseUrl) {
+          console.warn("Blocked unsafe cross-origin or non-HTTP SSE URL:", rawSseUrl);
+        }
+        if (safeSseUrl && typeof EventSource !== "undefined") {
           try {
-            const source = new EventSource(sseUrl);
+            const source = new EventSource(safeSseUrl);
             source.onopen = () => {
               if (statusInd) {
                 statusInd.setAttribute("data-live", "connected");

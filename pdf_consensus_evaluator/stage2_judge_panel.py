@@ -10,6 +10,11 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from pdf_consensus_evaluator.comb_filter import (
+    IMAGE_EXTENSIONS,
+    auto_detect_comb_rois,
+    prepare_crop_payload,
+)
 from pdf_consensus_evaluator.gemini_client import GeminiClient
 from pdf_consensus_evaluator.models import (
     CheckResult,
@@ -48,7 +53,7 @@ class Stage2JudgePanel:
     @staticmethod
     def _is_image_file(path: str) -> bool:
         ext = os.path.splitext(path)[1].lower()
-        return ext in (".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp")
+        return ext in IMAGE_EXTENSIONS
 
     def build_cropped_comb_judge_prompt(
         self,
@@ -139,6 +144,8 @@ class Stage2JudgePanel:
                     "format_regex": c.syntactic_rules.format_regex,
                     "masking_allowed": c.syntactic_rules.masking_allowed,
                     "expected_subfields": c.syntactic_rules.expected_subfields,
+                    "enum_values": c.syntactic_rules.enum_values,
+                    "value_range": c.syntactic_rules.value_range,
                 },
                 "semantic_grounding_rules": {
                     "source_section": c.semantic_grounding_rules.source_section,
@@ -201,9 +208,12 @@ class Stage2JudgePanel:
                 timeout=self.judge_timeout,
             )
 
-            exec_time = time.time() - start_time
             eval_list_raw = raw_response.get("evaluations", [])
-            
+            if not isinstance(eval_list_raw, list):
+                raise ValueError(
+                    f"Expected list for 'evaluations' in judge response, got {type(eval_list_raw).__name__}"
+                )
+
             evaluations = [
                 JudgeEvaluation.from_dict(item) for item in eval_list_raw
             ]
@@ -214,24 +224,32 @@ class Stage2JudgePanel:
                     c for c in rubric.extraction_criteria
                     if (c.field_type == "segmented_comb_box" or getattr(c.syntactic_rules, "field_type", None) == "segmented_comb_box")
                 ]
-                auto_rois = None
+                auto_rois: Optional[List[Tuple[float, float, float, float]]] = None
+                auto_roi_idx = 0
                 for cf in comb_fields:
                     bbox = cf.bounding_box or getattr(cf.syntactic_rules, "bounding_box", None)
                     if not bbox:
                         if auto_rois is None:
                             try:
-                                from utils.comb_filter import auto_detect_comb_rois
-                                auto_rois = auto_detect_comb_rois(target_path)
+                                auto_rois = await asyncio.to_thread(auto_detect_comb_rois, target_path)
                             except Exception:
                                 auto_rois = []
-                        if auto_rois:
-                            bbox = auto_rois[0]
+                        if auto_roi_idx < len(auto_rois):
+                            bbox = auto_rois[auto_roi_idx]
+                            auto_roi_idx += 1
+                        else:
+                            logger.warning(
+                                "Judge Panel: %s skipping comb crop audit for '%s' "
+                                "(no unique auto-detected comb ROI available; detected=%d).",
+                                judge_id,
+                                cf.field_name,
+                                len(auto_rois),
+                            )
 
                     cand_val = candidate_extraction.get(cf.field_name)
                     if bbox and cand_val is not None:
                         try:
-                            from utils.comb_filter import prepare_crop_payload
-                            crop_bytes = prepare_crop_payload(target_path, bbox)
+                            crop_bytes = await asyncio.to_thread(prepare_crop_payload, target_path, bbox)
                             crop_b64 = base64.b64encode(crop_bytes).decode("utf-8")
                             crop_sys, crop_prompt = self.build_cropped_comb_judge_prompt(
                                 field_name=cf.field_name,
@@ -257,7 +275,7 @@ class Stage2JudgePanel:
                                 ),
                                 timeout=self.judge_timeout,
                             )
-                            audit_verdict = str(audit_raw.get("audit_verdict", "")).upper()
+                            audit_verdict = str(audit_raw.get("audit_verdict", "")).strip().upper()
                             final_text = audit_raw.get("final_verified_text")
                             forensic_notes = audit_raw.get("forensic_notes", "")
 
@@ -295,6 +313,8 @@ class Stage2JudgePanel:
                                     matching_eval.justification = forensic_notes
                         except Exception as e:
                             logger.warning("Comb crop audit failed for judge %s on '%s': %s", judge_id, cf.field_name, e)
+
+            exec_time = time.time() - start_time
 
             logger.info(
                 "Judge Panel: %s completed in %.2fs (%d fields evaluated)",

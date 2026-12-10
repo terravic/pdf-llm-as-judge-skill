@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 import json
-import re
-from typing import Any, Dict, List, Optional, Union
+import math
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 class CheckResult(str, Enum):
@@ -62,8 +62,31 @@ class SyntacticRule:
     format_regex: Optional[str] = None
     masking_allowed: Optional[bool] = None
     expected_subfields: Optional[List[str]] = None
+    enum_values: Optional[List[Any]] = None
+    value_range: Optional[Dict[str, Any]] = None
     field_type: Optional[str] = None
     bounding_box: Optional[Tuple[float, float, float, float]] = None
+
+
+def _parse_bounding_box(raw: Any) -> Optional[Tuple[float, float, float, float]]:
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        raise ValueError(f"bounding_box must be a 4-element list/tuple, got {raw!r}")
+    coords: List[float] = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"bounding_box coordinates must be numeric, got {raw!r}")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"bounding_box coordinates must be finite, got {raw!r}")
+        coords.append(fv)
+    ymin, xmin, ymax, xmax = coords
+    if ymin >= ymax or xmin >= xmax:
+        raise ValueError(
+            f"Invalid bounding_box (expected ymin < ymax and xmin < xmax): {raw!r}"
+        )
+    return (ymin, xmin, ymax, xmax)
 
 
 @dataclass
@@ -83,29 +106,85 @@ class FieldExtractionCriteria:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> FieldExtractionCriteria:
-        syn_raw = data.get("syntactic_rules", {})
-        field_type = data.get("field_type") or syn_raw.get("field_type")
-        bbox_raw = data.get("bounding_box") or syn_raw.get("bounding_box")
-        bbox = tuple(bbox_raw) if bbox_raw else None
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"Expected dict for FieldExtractionCriteria, got {type(data).__name__}"
+            )
+        field_name = data.get("field_name")
+        if not isinstance(field_name, str) or not field_name.strip():
+            raise ValueError("FieldExtractionCriteria requires a non-empty string 'field_name'")
+
+        syn_raw = data.get("syntactic_rules")
+        if syn_raw is None:
+            syn_raw = {}
+        elif not isinstance(syn_raw, dict):
+            raise ValueError(
+                f"Expected dict or null for 'syntactic_rules', got {type(syn_raw).__name__}"
+            )
+
+        sem_raw = data.get("semantic_grounding_rules")
+        if sem_raw is None:
+            sem_raw = {}
+        elif not isinstance(sem_raw, dict):
+            raise ValueError(
+                f"Expected dict or null for 'semantic_grounding_rules', got {type(sem_raw).__name__}"
+            )
+
+        field_type = (
+            data.get("field_type")
+            if data.get("field_type") is not None
+            else syn_raw.get("field_type")
+        )
+        bbox_raw = (
+            data.get("bounding_box")
+            if data.get("bounding_box") is not None
+            else syn_raw.get("bounding_box")
+        )
+        bbox = _parse_bounding_box(bbox_raw)
+
+        expected_subfields = syn_raw.get("expected_subfields")
+        if expected_subfields is not None and not isinstance(expected_subfields, list):
+            raise ValueError(
+                f"Expected list or null for 'expected_subfields', got {type(expected_subfields).__name__}"
+            )
+        enum_values = syn_raw.get("enum_values")
+        if enum_values is not None and not isinstance(enum_values, list):
+            raise ValueError(
+                f"Expected list or null for 'enum_values', got {type(enum_values).__name__}"
+            )
+        value_range = syn_raw.get("value_range")
+        if value_range is not None and not isinstance(value_range, dict):
+            raise ValueError(
+                f"Expected dict or null for 'value_range', got {type(value_range).__name__}"
+            )
+
+        failure_modes = sem_raw.get("failure_modes")
+        if failure_modes is None:
+            failure_modes = []
+        elif not isinstance(failure_modes, list):
+            raise ValueError(
+                f"Expected list or null for 'failure_modes', got {type(failure_modes).__name__}"
+            )
 
         syn = SyntacticRule(
-            required=syn_raw.get("required", True),
-            type=syn_raw.get("type", "string"),
+            required=True if syn_raw.get("required") is None else bool(syn_raw.get("required")),
+            type=str(syn_raw.get("type") or "string"),
             min_tokens=syn_raw.get("min_tokens"),
             format_regex=syn_raw.get("format_regex"),
             masking_allowed=syn_raw.get("masking_allowed"),
-            expected_subfields=syn_raw.get("expected_subfields"),
+            expected_subfields=expected_subfields,
+            enum_values=enum_values,
+            value_range=value_range,
             field_type=field_type,
             bounding_box=bbox,
         )
-        sem_raw = data.get("semantic_grounding_rules", {})
         sem = SemanticGroundingRule(
-            source_section=sem_raw.get("source_section", ""),
-            verification_criteria=sem_raw.get("verification_criteria", ""),
-            failure_modes=sem_raw.get("failure_modes", []),
+            source_section=str(sem_raw.get("source_section") or ""),
+            verification_criteria=str(sem_raw.get("verification_criteria") or ""),
+            failure_modes=failure_modes,
         )
         return cls(
-            field_name=data["field_name"],
+            field_name=field_name,
             syntactic_rules=syn,
             semantic_grounding_rules=sem,
             field_type=field_type,
@@ -121,19 +200,27 @@ class RubricSpec:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> RubricSpec:
-        criteria = [
-            FieldExtractionCriteria.from_dict(item)
-            for item in data.get("extraction_criteria", [])
-        ]
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected dict for RubricSpec, got {type(data).__name__}")
+        raw_criteria = data.get("extraction_criteria")
+        if raw_criteria is None:
+            raw_criteria = []
+        elif not isinstance(raw_criteria, list):
+            raise ValueError(
+                f"Expected list or null for 'extraction_criteria', got {type(raw_criteria).__name__}"
+            )
+        criteria = [FieldExtractionCriteria.from_dict(item) for item in raw_criteria]
+        version_raw = data.get("rubric_version")
+        doc_type_raw = data.get("document_type")
         return cls(
-            rubric_version=data.get("rubric_version", "1.0"),
-            document_type=data.get("document_type", "Document"),
+            rubric_version=str(version_raw) if version_raw is not None else "1.0",
+            document_type=str(doc_type_raw) if doc_type_raw is not None else "Document",
             extraction_criteria=criteria,
         )
 
     @classmethod
     def from_json_file(cls, filepath: str) -> RubricSpec:
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(filepath, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
         return cls.from_dict(data)
 
@@ -156,17 +243,27 @@ class JudgeEvaluation:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> JudgeEvaluation:
-        syntactic_str = str(data.get("syntactic_check", "FAIL")).upper()
-        grounding_str = str(data.get("grounding_check", "FAIL")).upper()
-        verdict_str = str(data.get("verdict", "FAIL")).upper()
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected dict for JudgeEvaluation, got {type(data).__name__}")
+        syntactic_str = str(data.get("syntactic_check") or "FAIL").strip().upper()
+        grounding_str = str(data.get("grounding_check") or "FAIL").strip().upper()
+        verdict_str = str(data.get("verdict") or "FAIL").strip().upper()
+
+        syn_res = CheckResult.PASS if syntactic_str == "PASS" else CheckResult.FAIL
+        gnd_res = CheckResult.PASS if grounding_str == "PASS" else CheckResult.FAIL
+        verdict_res = (
+            CheckResult.PASS
+            if (verdict_str == "PASS" and syn_res == CheckResult.PASS and gnd_res == CheckResult.PASS)
+            else CheckResult.FAIL
+        )
 
         return cls(
-            field_name=data.get("field_name", ""),
-            syntactic_check=CheckResult.PASS if syntactic_str == "PASS" else CheckResult.FAIL,
-            grounding_check=CheckResult.PASS if grounding_str == "PASS" else CheckResult.FAIL,
-            verdict=CheckResult.PASS if verdict_str == "PASS" else CheckResult.FAIL,
-            failure_mode=data.get("failure_mode", "NONE"),
-            justification=data.get("justification", ""),
+            field_name=str(data.get("field_name") or ""),
+            syntactic_check=syn_res,
+            grounding_check=gnd_res,
+            verdict=verdict_res,
+            failure_mode=str(data.get("failure_mode") or "NONE").strip() or "NONE",
+            justification=str(data.get("justification") or ""),
             proposed_correction=data.get("proposed_correction"),
         )
 
@@ -205,7 +302,7 @@ class ExceptionDetail:
     candidate_value: Any
     agreement_ratio: str
     failure_modes: List[str]
-    justifications: List[str]
+    dissent_reasons: List[str]
     proposed_corrections: List[Any]
     recommended_routing: str
 

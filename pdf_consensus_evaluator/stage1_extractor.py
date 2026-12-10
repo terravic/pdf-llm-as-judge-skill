@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import os
 from typing import Any, Dict, Optional, Tuple
 
+from pdf_consensus_evaluator.comb_filter import IMAGE_EXTENSIONS, prepare_crop_payload
 from pdf_consensus_evaluator.gemini_client import GeminiClient
 from pdf_consensus_evaluator.models import RubricSpec
 
@@ -39,9 +41,15 @@ class Stage1Extractor:
             regex_info = ""
             if c.syntactic_rules.format_regex:
                 regex_info = f" conforming to regex /{c.syntactic_rules.format_regex}/"
-            
+            enum_info = ""
+            if c.syntactic_rules.enum_values:
+                enum_info = f" allowed values {c.syntactic_rules.enum_values}"
+            range_info = ""
+            if c.syntactic_rules.value_range:
+                range_info = f" in range {c.syntactic_rules.value_range}"
+
             field_desc = (
-                f"- '{c.field_name}' (type: {c.syntactic_rules.type}{subfields_info}{regex_info}): "
+                f"- '{c.field_name}' (type: {c.syntactic_rules.type}{subfields_info}{regex_info}{enum_info}{range_info}): "
                 f"Extract from '{c.semantic_grounding_rules.source_section}'. "
                 f"Criteria: {c.semantic_grounding_rules.verification_criteria}"
             )
@@ -93,7 +101,7 @@ class Stage1Extractor:
 
     def _is_image_file(self, file_path: str) -> bool:
         ext = os.path.splitext(file_path.lower())[1]
-        return ext in [".jpg", ".jpeg", ".png", ".webp", ".tiff", ".tif", ".heic", ".heif", ".gif"]
+        return ext in IMAGE_EXTENSIONS
 
     def extract(
         self,
@@ -142,7 +150,6 @@ class Stage1Extractor:
                 bbox = cf.bounding_box or getattr(cf.syntactic_rules, "bounding_box", None)
                 if bbox:
                     try:
-                        from utils.comb_filter import prepare_crop_payload
                         crop_bytes = prepare_crop_payload(target_path, bbox)
                         crop_b64 = base64.b64encode(crop_bytes).decode("utf-8")
                         crop_sys, crop_prompt = self.build_cropped_comb_prompt(cf.field_name)
@@ -219,8 +226,7 @@ class Stage1Extractor:
                 bbox = cf.bounding_box or getattr(cf.syntactic_rules, "bounding_box", None)
                 if bbox:
                     try:
-                        from utils.comb_filter import prepare_crop_payload
-                        crop_bytes = prepare_crop_payload(target_path, bbox)
+                        crop_bytes = await asyncio.to_thread(prepare_crop_payload, target_path, bbox)
                         crop_b64 = base64.b64encode(crop_bytes).decode("utf-8")
                         crop_sys, crop_prompt = self.build_cropped_comb_prompt(cf.field_name)
 

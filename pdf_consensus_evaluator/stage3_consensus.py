@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 import logging
+import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,47 +24,89 @@ from pdf_consensus_evaluator.models import (
 logger = logging.getLogger("pdf_consensus_evaluator.stage3")
 
 
+_PADDED_SLASH_DATE_RE = re.compile(r"^(\d{2})/(\d{2})/(\d{4})$")
+_UNPADDED_SLASH_DATE_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
+_PADDED_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_UNPADDED_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+
+
 def normalize_comparable_value(val: Any) -> str:
-    """Normalizes candidate or proposed values for semantic equivalence checking."""
+    """Normalizes candidate or proposed values for comparable string representation."""
     if val is None:
         return ""
     if isinstance(val, bool):
-        return str(val).lower()
+        return "true" if val else "false"
     if isinstance(val, (int, float)):
         return str(val)
     if isinstance(val, (dict, list)):
-        return json.dumps(val, sort_keys=True, default=str).strip().lower()
+        return json.dumps(val, sort_keys=True, default=str).strip()
 
-    s = str(val).strip()
-    s_cleaned = re.sub(r"\s+", " ", s).lower()
-    return s_cleaned
+    return re.sub(r"\s+", " ", str(val).strip())
+
+
+def _strict_equal(a: Any, b: Any) -> bool:
+    """Checks exact structural equality without conflating bool with int/float."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strict_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _is_canonical_date_vs_unpadded(candidate: str, proposed: str) -> bool:
+    """Checks if candidate is a zero-padded date and proposed is the exact same date
+    with the same delimiter and omitted leading zeros (e.g. '02/03/1944' vs '2/3/1944')."""
+    m_cand = _PADDED_SLASH_DATE_RE.fullmatch(candidate)
+    m_prop = _UNPADDED_SLASH_DATE_RE.fullmatch(proposed)
+    if m_cand and m_prop:
+        c_p1, c_p2, c_year = (int(g) for g in m_cand.groups())
+        p_p1, p_p2, p_year = (int(g) for g in m_prop.groups())
+        if (c_p1, c_p2, c_year) != (p_p1, p_p2, p_year):
+            return False
+        return (
+            1000 <= c_year <= 2999
+            and 1 <= c_p1 <= 31
+            and 1 <= c_p2 <= 31
+            and (c_p1 <= 12 or c_p2 <= 12)
+        )
+
+    m_cand_iso = _PADDED_ISO_DATE_RE.fullmatch(candidate)
+    m_prop_iso = _UNPADDED_ISO_DATE_RE.fullmatch(proposed)
+    if m_cand_iso and m_prop_iso:
+        c_year, c_month, c_day = (int(g) for g in m_cand_iso.groups())
+        p_year, p_month, p_day = (int(g) for g in m_prop_iso.groups())
+        if (c_year, c_month, c_day) != (p_year, p_month, p_day):
+            return False
+        return 1000 <= c_year <= 2999 and 1 <= c_month <= 12 and 1 <= c_day <= 31
+
+    return False
 
 
 def is_value_equivalent(candidate: Any, proposed: Any) -> bool:
-    """Checks whether a proposed correction is equivalent to the candidate value."""
+    """Checks whether a proposed correction is strictly equivalent to the candidate value."""
     if candidate is None or proposed is None:
         return False
-    if candidate == proposed:
-        return True
-
-    norm_cand = normalize_comparable_value(candidate)
-    norm_prop = normalize_comparable_value(proposed)
-    if norm_cand == norm_prop and norm_cand != "":
-        return True
-
-    # Check date variations (e.g. leading zero date differences like 2/3/1944 vs 02/03/1944)
-    cand_date_parts = re.split(r"[/ \-.]", norm_cand)
-    prop_date_parts = re.split(r"[/ \-.]", norm_prop)
-    if len(cand_date_parts) == 3 and len(prop_date_parts) == 3:
-        try:
-            cand_ints = [int(p) for p in cand_date_parts if p.isdigit()]
-            prop_ints = [int(p) for p in prop_date_parts if p.isdigit()]
-            if len(cand_ints) == 3 and len(prop_ints) == 3 and cand_ints == prop_ints:
-                return True
-        except (ValueError, TypeError):
-            pass
-
-    return False
+    if isinstance(candidate, bool) != isinstance(proposed, bool):
+        return False
+    if isinstance(candidate, (int, float)) and isinstance(proposed, (int, float)):
+        return candidate == proposed
+    if type(candidate) is not type(proposed):
+        return False
+    if isinstance(candidate, (dict, list)):
+        return _strict_equal(candidate, proposed)
+    if isinstance(candidate, str):
+        cand_clean = re.sub(r"\s+", " ", candidate.strip())
+        prop_clean = re.sub(r"\s+", " ", proposed.strip())
+        if cand_clean == prop_clean and cand_clean != "":
+            return True
+        return _is_canonical_date_vs_unpadded(cand_clean, prop_clean)
+    return candidate == proposed
 
 
 class ConsensusEngine:
@@ -73,8 +117,18 @@ class ConsensusEngine:
         min_pass_ratio: float = 0.8,  # Default 4/5 (0.8) for auto-accept
         contested_min_ratio: float = 0.5,  # 3/5 (0.6) is contested HITL
     ):
-        self.min_pass_ratio = min_pass_ratio
-        self.contested_min_ratio = contested_min_ratio
+        if isinstance(min_pass_ratio, bool) or not math.isfinite(min_pass_ratio) or not (0.0 <= min_pass_ratio <= 1.0):
+            raise ValueError(f"min_pass_ratio must be a finite float in [0.0, 1.0], got {min_pass_ratio!r}")
+        if (
+            isinstance(contested_min_ratio, bool)
+            or not math.isfinite(contested_min_ratio)
+            or not (0.0 <= contested_min_ratio <= 1.0)
+        ):
+            raise ValueError(
+                f"contested_min_ratio must be a finite float in [0.0, 1.0], got {contested_min_ratio!r}"
+            )
+        self.min_pass_ratio = float(min_pass_ratio)
+        self.contested_min_ratio = float(contested_min_ratio)
 
     def evaluate_field(
         self,
@@ -108,16 +162,22 @@ class ConsensusEngine:
         proposed_corrections: List[Any] = []
 
         for report in valid_reports:
-            # Locate evaluation for this field in the judge report
-            field_eval = next(
-                (ev for ev in report.evaluations if ev.field_name == field_name),
-                None,
-            )
+            # Fail closed across duplicate field evaluations in a single judge report
+            matching_evals = [
+                ev for ev in report.evaluations if ev.field_name == field_name
+            ]
 
-            if field_eval is not None:
-                is_pass = field_eval.verdict == CheckResult.PASS
-                # Reconcile phantom dissent where judge voted FAIL but proposed correction is equivalent to candidate
-                if not is_pass and field_eval.proposed_correction is not None:
+            if not matching_evals:
+                dissent_reasons.append(
+                    f"[{report.judge_id}] Field omitted from judge output"
+                )
+                failure_modes.append("MISSING_VALUE")
+                continue
+
+            failing_evals = []
+            for field_eval in matching_evals:
+                eval_pass = field_eval.verdict == CheckResult.PASS
+                if not eval_pass and field_eval.proposed_correction is not None:
                     if is_value_equivalent(candidate_value, field_eval.proposed_correction):
                         logger.info(
                             "Stage 3 Consensus: Reconciled phantom dissent for field '%s' from %s (proposed '%s' == candidate '%s')",
@@ -126,11 +186,14 @@ class ConsensusEngine:
                             field_eval.proposed_correction,
                             candidate_value,
                         )
-                        is_pass = True
+                        eval_pass = True
+                if not eval_pass:
+                    failing_evals.append(field_eval)
 
-                if is_pass:
-                    passes += 1
-                else:
+            if not failing_evals:
+                passes += 1
+            else:
+                for field_eval in failing_evals:
                     if field_eval.failure_mode and field_eval.failure_mode != "NONE":
                         failure_modes.append(field_eval.failure_mode)
                     if field_eval.justification:
@@ -139,58 +202,42 @@ class ConsensusEngine:
                         )
                     if field_eval.proposed_correction is not None:
                         proposed_corrections.append(field_eval.proposed_correction)
-            else:
-                dissent_reasons.append(
-                    f"[{report.judge_id}] Field omitted from judge output"
-                )
-                failure_modes.append("MISSING_VALUE")
 
         ratio = passes / total_judges
 
-        # Status Classification Logic
-        if total_judges >= 5:
-            if passes == total_judges:
-                status = StatusClassification.UNANIMOUS_PASS
-                confidence = "Very High Confidence (>=98%)"
-                routing = RoutingAction.AUTO_ACCEPT
-                accepted_val = candidate_value
-            elif passes == total_judges - 1:
-                status = StatusClassification.MAJORITY_PASS
-                confidence = "High Confidence (90-95%)"
-                routing = RoutingAction.AUTO_ACCEPT_WITH_WARNING
-                accepted_val = candidate_value
-            elif passes == total_judges - 2:
-                status = StatusClassification.CONTESTED
-                confidence = "Split Verdict (approx 60%)"
-                routing = RoutingAction.ROUTE_TO_HITL
-                accepted_val = None
-            else:
-                status = StatusClassification.REJECTED
-                confidence = f"Low Confidence / Failure ({passes}/{total_judges})"
-                routing = RoutingAction.FLAG_FOR_RESUBMISSION
-                accepted_val = None
+        # Unified ratio-based classification honoring configured min_pass_ratio for all panel sizes
+        if passes == total_judges:
+            status = StatusClassification.UNANIMOUS_PASS
+            confidence = (
+                "Very High Confidence (>=98%)"
+                if total_judges >= 5
+                else f"Unanimous Pass ({passes}/{total_judges})"
+            )
+            routing = RoutingAction.AUTO_ACCEPT
+            accepted_val = candidate_value
+        elif ratio >= self.min_pass_ratio:
+            status = StatusClassification.MAJORITY_PASS
+            confidence = (
+                "High Confidence (90-95%)"
+                if total_judges >= 5
+                else f"Majority Pass ({passes}/{total_judges})"
+            )
+            routing = RoutingAction.AUTO_ACCEPT_WITH_WARNING
+            accepted_val = candidate_value
+        elif ratio >= self.contested_min_ratio:
+            status = StatusClassification.CONTESTED
+            confidence = (
+                "Split Verdict (approx 60%)"
+                if total_judges == 5 and passes == 3
+                else f"Split Verdict ({passes}/{total_judges})"
+            )
+            routing = RoutingAction.ROUTE_TO_HITL
+            accepted_val = None
         else:
-            # Scaled threshold for degraded quorum
-            if ratio >= 0.99:
-                status = StatusClassification.UNANIMOUS_PASS
-                confidence = f"Unanimous Pass ({passes}/{total_judges})"
-                routing = RoutingAction.AUTO_ACCEPT
-                accepted_val = candidate_value
-            elif ratio >= self.min_pass_ratio:
-                status = StatusClassification.MAJORITY_PASS
-                confidence = f"Majority Pass ({passes}/{total_judges})"
-                routing = RoutingAction.AUTO_ACCEPT_WITH_WARNING
-                accepted_val = candidate_value
-            elif ratio >= self.contested_min_ratio:
-                status = StatusClassification.CONTESTED
-                confidence = f"Contested ({passes}/{total_judges})"
-                routing = RoutingAction.ROUTE_TO_HITL
-                accepted_val = None
-            else:
-                status = StatusClassification.REJECTED
-                confidence = f"Rejected ({passes}/{total_judges})"
-                routing = RoutingAction.FLAG_FOR_RESUBMISSION
-                accepted_val = None
+            status = StatusClassification.REJECTED
+            confidence = f"Low Confidence / Failure ({passes}/{total_judges})"
+            routing = RoutingAction.FLAG_FOR_RESUBMISSION
+            accepted_val = None
 
         return FieldConsensus(
             field_name=field_name,
@@ -203,7 +250,7 @@ class ConsensusEngine:
             routing_action=routing,
             accepted_value=accepted_val,
             dissent_reasons=dissent_reasons,
-            failure_modes_detected=list(set(failure_modes)),
+            failure_modes_detected=list(dict.fromkeys(failure_modes)),
             proposed_corrections=proposed_corrections,
         )
 
@@ -256,16 +303,20 @@ class ConsensusEngine:
             if fc.status in (StatusClassification.UNANIMOUS_PASS, StatusClassification.MAJORITY_PASS):
                 accepted_payload[field_name] = fc.accepted_value
             else:
-                exceptions.append({
-                    "field_name": field_name,
-                    "status": fc.status.value,
-                    "candidate_value": candidate_val,
-                    "agreement_ratio": f"{fc.agreement_count}/{fc.total_judges}",
-                    "failure_modes": fc.failure_modes_detected,
-                    "dissent_reasons": fc.dissent_reasons,
-                    "proposed_corrections": fc.proposed_corrections,
-                    "recommended_routing": fc.routing_action.value,
-                })
+                exceptions.append(
+                    asdict(
+                        ExceptionDetail(
+                            field_name=field_name,
+                            status=fc.status.value,
+                            candidate_value=candidate_val,
+                            agreement_ratio=f"{fc.agreement_count}/{fc.total_judges}",
+                            failure_modes=fc.failure_modes_detected,
+                            dissent_reasons=fc.dissent_reasons,
+                            proposed_corrections=fc.proposed_corrections,
+                            recommended_routing=fc.routing_action.value,
+                        )
+                    )
+                )
 
             # Field audit log
             audit_trail.append({
@@ -288,7 +339,9 @@ class ConsensusEngine:
             1 for fc in field_consensus_list if fc.status == StatusClassification.REJECTED
         )
 
-        valid_judges_count = sum(1 for r in judge_reports if r.error is None)
+        valid_judges_count = sum(
+            1 for r in judge_reports if r.error is None and r.evaluations
+        )
 
         judge_reports_data = [
             {

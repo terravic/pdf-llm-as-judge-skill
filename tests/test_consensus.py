@@ -318,3 +318,184 @@ def test_phantom_dissent_date_format_normalization_reconciliation():
     assert fc.status == StatusClassification.UNANIMOUS_PASS
     assert fc.accepted_value == "02/03/1944"
 
+
+def test_custom_min_pass_ratio_respected_for_5_judges():
+    """With min_pass_ratio=1.0, 4/5 must NOT auto-accept as MAJORITY_PASS."""
+    engine = ConsensusEngine(min_pass_ratio=1.0)
+    reports = create_mock_judge_reports(
+        num_judges=5,
+        field_verdicts={
+            "ssn": [
+                CheckResult.PASS,
+                CheckResult.PASS,
+                CheckResult.PASS,
+                CheckResult.PASS,
+                CheckResult.FAIL,
+            ]
+        },
+    )
+    fc = engine.evaluate_field("ssn", "987-65-4320", reports)
+    assert fc.agreement_count == 4
+    assert fc.total_judges == 5
+    assert fc.status == StatusClassification.CONTESTED
+    assert fc.routing_action == RoutingAction.ROUTE_TO_HITL
+    assert fc.accepted_value is None
+
+
+def test_large_panels_honor_min_pass_ratio():
+    """8/10 and 12/15 meet default min_pass_ratio=0.8 and must be MAJORITY_PASS."""
+    engine = ConsensusEngine(min_pass_ratio=0.8)
+
+    reports_10 = create_mock_judge_reports(
+        num_judges=10,
+        field_verdicts={"f": [CheckResult.PASS] * 8 + [CheckResult.FAIL] * 2},
+    )
+    fc_10 = engine.evaluate_field("f", "val", reports_10)
+    assert fc_10.status == StatusClassification.MAJORITY_PASS
+    assert fc_10.accepted_value == "val"
+
+    reports_15 = create_mock_judge_reports(
+        num_judges=15,
+        field_verdicts={"f": [CheckResult.PASS] * 12 + [CheckResult.FAIL] * 3},
+    )
+    fc_15 = engine.evaluate_field("f", "val", reports_15)
+    assert fc_15.status == StatusClassification.MAJORITY_PASS
+    assert fc_15.accepted_value == "val"
+
+    reports_10_split = create_mock_judge_reports(
+        num_judges=10,
+        field_verdicts={"f": [CheckResult.PASS] * 7 + [CheckResult.FAIL] * 3},
+    )
+    fc_10_split = engine.evaluate_field("f", "val", reports_10_split)
+    assert fc_10_split.status == StatusClassification.CONTESTED
+    assert fc_10_split.accepted_value is None
+
+
+def test_consensus_engine_rejects_invalid_ratio_bounds():
+    for bad in (float("nan"), float("inf"), -0.1, 1.1):
+        with pytest.raises(ValueError):
+            ConsensusEngine(min_pass_ratio=bad)
+
+
+@pytest.mark.parametrize(
+    "candidate,proposed",
+    [
+        ("987-65-20", "987-65-0020"),   # Truncated SSN leading zeros
+        ("1984/11/23", "1984-11-23"),   # Wrong date delimiter
+        ("c50.912", "C50.912"),         # Case mismatch in code
+        ("2/3/1944", "02/03/1944"),     # Candidate lacks required leading zeros
+        (True, 1),                      # Bool vs int
+        (False, 0),                     # Bool vs int
+        ("12.4", 12.4),                 # String vs float
+    ],
+)
+def test_format_and_type_mismatches_not_overturned(candidate, proposed):
+    from pdf_consensus_evaluator.stage3_consensus import is_value_equivalent
+
+    assert is_value_equivalent(candidate, proposed) is False
+
+    engine = ConsensusEngine()
+    reports = [
+        JudgeReport(
+            judge_id=f"judge_{i + 1}",
+            model_name="gemini-3.8-flash",
+            thinking_budget=2048,
+            evaluations=[
+                JudgeEvaluation(
+                    field_name="target",
+                    syntactic_check=CheckResult.FAIL,
+                    grounding_check=CheckResult.PASS,
+                    verdict=CheckResult.FAIL,
+                    failure_mode="FORMAT_MISMATCH",
+                    justification="Candidate violates rubric format/type.",
+                    proposed_correction=proposed,
+                )
+            ],
+        )
+        for i in range(5)
+    ]
+    fc = engine.evaluate_field("target", candidate, reports)
+    assert fc.agreement_count == 0
+    assert fc.status == StatusClassification.REJECTED
+    assert fc.accepted_value is None
+
+
+def test_duplicate_field_evaluations_fail_closed():
+    """If a single judge emits both PASS and FAIL for the same field, fail closed."""
+    engine = ConsensusEngine()
+    reports = [
+        JudgeReport(
+            judge_id="judge_1",
+            model_name="gemini-3.8-flash",
+            thinking_budget=2048,
+            evaluations=[
+                JudgeEvaluation(
+                    field_name="ssn",
+                    syntactic_check=CheckResult.PASS,
+                    grounding_check=CheckResult.PASS,
+                    verdict=CheckResult.PASS,
+                    failure_mode="NONE",
+                    justification="Initial pass",
+                ),
+                JudgeEvaluation(
+                    field_name="ssn",
+                    syntactic_check=CheckResult.PASS,
+                    grounding_check=CheckResult.FAIL,
+                    verdict=CheckResult.FAIL,
+                    failure_mode="DIGIT_TRANSPOSITION",
+                    justification="Duplicate entry found error",
+                    proposed_correction="987-65-4320",
+                ),
+            ],
+        )
+    ]
+    fc = engine.evaluate_field("ssn", "987-65-4321", reports)
+    assert fc.agreement_count == 0
+    assert fc.status == StatusClassification.REJECTED
+    assert fc.failure_modes_detected == ["DIGIT_TRANSPOSITION"]
+
+
+def test_empty_evaluations_reflected_in_quorum_metadata_and_deterministic_modes():
+    from pdf_consensus_evaluator.models import (
+        FieldExtractionCriteria,
+        SemanticGroundingRule,
+        SyntacticRule,
+    )
+
+    engine = ConsensusEngine()
+    rubric = RubricSpec(
+        rubric_version="1.0",
+        document_type="TestDoc",
+        extraction_criteria=[
+            FieldExtractionCriteria(
+                field_name="f1",
+                syntactic_rules=SyntacticRule(),
+                semantic_grounding_rules=SemanticGroundingRule(),
+            )
+        ],
+    )
+    empty_reports = [
+        JudgeReport(
+            judge_id=f"judge_{i + 1}",
+            model_name="gemini-3.8-flash",
+            thinking_budget=2048,
+            evaluations=[],
+            error=None,
+        )
+        for i in range(5)
+    ]
+    report = engine.aggregate(rubric, {"f1": "val"}, empty_reports)
+    assert report.quorum_metadata["requested_judges"] == 5
+    assert report.quorum_metadata["successful_judges"] == 0
+    assert report.quorum_metadata["quorum_degraded"] is True
+    assert report.consensus_breakdown["f1"]["total_judges"] == 0
+
+    # Deterministic order of failure_modes_detected
+    ordered_reports = create_mock_judge_reports(
+        num_judges=4,
+        field_verdicts={"f1": [CheckResult.FAIL] * 4},
+        failure_modes={"f1": ["WRONG_ENTITY", "HALLUCINATION", "WRONG_ENTITY", "FORMAT_MISMATCH"]},
+    )
+    fc = engine.evaluate_field("f1", "bad", ordered_reports)
+    assert fc.failure_modes_detected == ["WRONG_ENTITY", "HALLUCINATION", "FORMAT_MISMATCH"]
+

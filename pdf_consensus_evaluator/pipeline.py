@@ -57,6 +57,12 @@ class ExtractionConsensusPipeline:
 
         if not os.path.exists(target_path):
             raise FileNotFoundError(f"Source document not found: {target_path}")
+        if not os.path.isfile(target_path):
+            raise IsADirectoryError(f"Source document path is not a regular file: {target_path}")
+        if candidate_extraction is not None and not isinstance(candidate_extraction, dict):
+            raise ValueError(
+                f"candidate_extraction must be a JSON object (dict), got {type(candidate_extraction).__name__}"
+            )
 
         # Primary Multimodal Extraction
         if candidate_extraction is None:
