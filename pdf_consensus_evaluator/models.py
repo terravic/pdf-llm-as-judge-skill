@@ -6,7 +6,29 @@ from dataclasses import dataclass, field, asdict
 from enum import Enum
 import json
 import math
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
+
+DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_THINKING_BUDGET = 2048
+SEGMENTED_COMB_BOX_TYPE = "segmented_comb_box"
+
+_T = TypeVar("_T")
+
+
+def _expect_optional(
+    data: Dict[str, Any],
+    key: str,
+    expected_type: Type[_T],
+    default: Optional[_T] = None,
+) -> Optional[_T]:
+    val = data.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, expected_type):
+        raise ValueError(
+            f"Expected {expected_type.__name__} or null for '{key}', got {type(val).__name__}"
+        )
+    return val
 
 
 class CheckResult(str, Enum):
@@ -67,6 +89,18 @@ class SyntacticRule:
     field_type: Optional[str] = None
     bounding_box: Optional[Tuple[float, float, float, float]] = None
 
+    def to_prompt_dict(self) -> Dict[str, Any]:
+        return {
+            "required": self.required,
+            "type": self.type,
+            "min_tokens": self.min_tokens,
+            "format_regex": self.format_regex,
+            "masking_allowed": self.masking_allowed,
+            "expected_subfields": self.expected_subfields,
+            "enum_values": self.enum_values,
+            "value_range": self.value_range,
+        }
+
 
 def _parse_bounding_box(raw: Any) -> Optional[Tuple[float, float, float, float]]:
     if raw is None:
@@ -95,6 +129,13 @@ class SemanticGroundingRule:
     verification_criteria: str = ""
     failure_modes: List[str] = field(default_factory=list)
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "source_section": self.source_section,
+            "verification_criteria": self.verification_criteria,
+            "failure_modes": self.failure_modes,
+        }
+
 
 @dataclass
 class FieldExtractionCriteria:
@@ -103,6 +144,18 @@ class FieldExtractionCriteria:
     semantic_grounding_rules: SemanticGroundingRule
     field_type: Optional[str] = None
     bounding_box: Optional[Tuple[float, float, float, float]] = None
+
+    @property
+    def resolved_field_type(self) -> Optional[str]:
+        return self.field_type or self.syntactic_rules.field_type
+
+    @property
+    def resolved_bounding_box(self) -> Optional[Tuple[float, float, float, float]]:
+        return self.bounding_box or self.syntactic_rules.bounding_box
+
+    @property
+    def is_comb_field(self) -> bool:
+        return self.resolved_field_type == SEGMENTED_COMB_BOX_TYPE
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> FieldExtractionCriteria:
@@ -114,21 +167,9 @@ class FieldExtractionCriteria:
         if not isinstance(field_name, str) or not field_name.strip():
             raise ValueError("FieldExtractionCriteria requires a non-empty string 'field_name'")
 
-        syn_raw = data.get("syntactic_rules")
-        if syn_raw is None:
-            syn_raw = {}
-        elif not isinstance(syn_raw, dict):
-            raise ValueError(
-                f"Expected dict or null for 'syntactic_rules', got {type(syn_raw).__name__}"
-            )
-
-        sem_raw = data.get("semantic_grounding_rules")
-        if sem_raw is None:
-            sem_raw = {}
-        elif not isinstance(sem_raw, dict):
-            raise ValueError(
-                f"Expected dict or null for 'semantic_grounding_rules', got {type(sem_raw).__name__}"
-            )
+        syn_raw = _expect_optional(data, "syntactic_rules", dict, default={})
+        sem_raw = _expect_optional(data, "semantic_grounding_rules", dict, default={})
+        assert syn_raw is not None and sem_raw is not None
 
         field_type = (
             data.get("field_type")
@@ -142,29 +183,11 @@ class FieldExtractionCriteria:
         )
         bbox = _parse_bounding_box(bbox_raw)
 
-        expected_subfields = syn_raw.get("expected_subfields")
-        if expected_subfields is not None and not isinstance(expected_subfields, list):
-            raise ValueError(
-                f"Expected list or null for 'expected_subfields', got {type(expected_subfields).__name__}"
-            )
-        enum_values = syn_raw.get("enum_values")
-        if enum_values is not None and not isinstance(enum_values, list):
-            raise ValueError(
-                f"Expected list or null for 'enum_values', got {type(enum_values).__name__}"
-            )
-        value_range = syn_raw.get("value_range")
-        if value_range is not None and not isinstance(value_range, dict):
-            raise ValueError(
-                f"Expected dict or null for 'value_range', got {type(value_range).__name__}"
-            )
-
-        failure_modes = sem_raw.get("failure_modes")
-        if failure_modes is None:
-            failure_modes = []
-        elif not isinstance(failure_modes, list):
-            raise ValueError(
-                f"Expected list or null for 'failure_modes', got {type(failure_modes).__name__}"
-            )
+        expected_subfields = _expect_optional(syn_raw, "expected_subfields", list)
+        enum_values = _expect_optional(syn_raw, "enum_values", list)
+        value_range = _expect_optional(syn_raw, "value_range", dict)
+        failure_modes = _expect_optional(sem_raw, "failure_modes", list, default=[])
+        assert failure_modes is not None
 
         syn = SyntacticRule(
             required=True if syn_raw.get("required") is None else bool(syn_raw.get("required")),
@@ -202,13 +225,8 @@ class RubricSpec:
     def from_dict(cls, data: Dict[str, Any]) -> RubricSpec:
         if not isinstance(data, dict):
             raise ValueError(f"Expected dict for RubricSpec, got {type(data).__name__}")
-        raw_criteria = data.get("extraction_criteria")
-        if raw_criteria is None:
-            raw_criteria = []
-        elif not isinstance(raw_criteria, list):
-            raise ValueError(
-                f"Expected list or null for 'extraction_criteria', got {type(raw_criteria).__name__}"
-            )
+        raw_criteria = _expect_optional(data, "extraction_criteria", list, default=[])
+        assert raw_criteria is not None
         criteria = [FieldExtractionCriteria.from_dict(item) for item in raw_criteria]
         version_raw = data.get("rubric_version")
         doc_type_raw = data.get("document_type")
@@ -245,15 +263,15 @@ class JudgeEvaluation:
     def from_dict(cls, data: Dict[str, Any]) -> JudgeEvaluation:
         if not isinstance(data, dict):
             raise ValueError(f"Expected dict for JudgeEvaluation, got {type(data).__name__}")
-        syntactic_str = str(data.get("syntactic_check") or "FAIL").strip().upper()
-        grounding_str = str(data.get("grounding_check") or "FAIL").strip().upper()
-        verdict_str = str(data.get("verdict") or "FAIL").strip().upper()
+        syntactic_str = str(data.get("syntactic_check") or CheckResult.FAIL.value).strip().upper()
+        grounding_str = str(data.get("grounding_check") or CheckResult.FAIL.value).strip().upper()
+        verdict_str = str(data.get("verdict") or CheckResult.FAIL.value).strip().upper()
 
-        syn_res = CheckResult.PASS if syntactic_str == "PASS" else CheckResult.FAIL
-        gnd_res = CheckResult.PASS if grounding_str == "PASS" else CheckResult.FAIL
+        syn_res = CheckResult.PASS if syntactic_str == CheckResult.PASS.value else CheckResult.FAIL
+        gnd_res = CheckResult.PASS if grounding_str == CheckResult.PASS.value else CheckResult.FAIL
         verdict_res = (
             CheckResult.PASS
-            if (verdict_str == "PASS" and syn_res == CheckResult.PASS and gnd_res == CheckResult.PASS)
+            if (verdict_str == CheckResult.PASS.value and syn_res == CheckResult.PASS and gnd_res == CheckResult.PASS)
             else CheckResult.FAIL
         )
 
@@ -262,7 +280,7 @@ class JudgeEvaluation:
             syntactic_check=syn_res,
             grounding_check=gnd_res,
             verdict=verdict_res,
-            failure_mode=str(data.get("failure_mode") or "NONE").strip() or "NONE",
+            failure_mode=str(data.get("failure_mode") or FailureMode.NONE.value).strip() or FailureMode.NONE.value,
             justification=str(data.get("justification") or ""),
             proposed_correction=data.get("proposed_correction"),
         )
@@ -322,9 +340,9 @@ class PipelineReport:
     exceptions: List[Dict[str, Any]]
     consensus_breakdown: Dict[str, Any]
     audit_trail: List[Dict[str, Any]]
-    extractor_model: str = "gemini-3.8-flash"
-    judge_model: str = "gemini-3.8-flash"
-    thinking_budget: int = 2048
+    extractor_model: str = DEFAULT_MODEL
+    judge_model: str = DEFAULT_MODEL
+    thinking_budget: int = DEFAULT_THINKING_BUDGET
     judge_reports: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:

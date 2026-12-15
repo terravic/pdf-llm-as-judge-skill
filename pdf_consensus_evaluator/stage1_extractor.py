@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import logging
-import os
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from pdf_consensus_evaluator.comb_filter import IMAGE_EXTENSIONS, prepare_crop_payload
+from pdf_consensus_evaluator.comb_filter import (
+    is_image_file,
+    load_image,
+    prepare_crop_payload,
+)
 from pdf_consensus_evaluator.gemini_client import GeminiClient
-from pdf_consensus_evaluator.models import RubricSpec
+from pdf_consensus_evaluator.models import DEFAULT_MODEL, RubricSpec
 
 logger = logging.getLogger("pdf_consensus_evaluator.stage1")
 
@@ -19,7 +21,7 @@ logger = logging.getLogger("pdf_consensus_evaluator.stage1")
 class Stage1Extractor:
     """Primary multimodal extractor using high-throughput Gemini model with thinking disabled."""
 
-    DEFAULT_MODEL = "gemini-3.8-flash"
+    DEFAULT_MODEL = DEFAULT_MODEL
 
     def __init__(
         self,
@@ -100,28 +102,65 @@ class Stage1Extractor:
         return system_instruction, prompt
 
     def _is_image_file(self, file_path: str) -> bool:
-        ext = os.path.splitext(file_path.lower())[1]
-        return ext in IMAGE_EXTENSIONS
+        return is_image_file(file_path)
 
-    def extract(
+    def _prepare_extraction_request(
         self,
-        document_path: Optional[str] = None,
-        rubric: Optional[RubricSpec] = None,
-        pdf_path: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Synchronous primary extraction from document (PDF or image)."""
+        document_path: Optional[str],
+        rubric: Optional[RubricSpec],
+        pdf_path: Optional[str],
+    ) -> Tuple[str, str, str]:
         target_path = document_path or pdf_path
         if not target_path:
             raise ValueError("document_path or pdf_path must be provided")
         if rubric is None:
             raise ValueError("rubric must be provided")
-
         system_instruction = self.build_system_instruction(rubric)
         prompt = (
             f"PRIMARY MULTIMODAL EXTRACTION:\n"
             f"Extract all specified fields for document type '{rubric.document_type}' "
             f"from the attached document according to the rubric criteria. Return valid JSON."
         )
+        return target_path, system_instruction, prompt
+
+    @staticmethod
+    def _iter_comb_fields(
+        rubric: RubricSpec,
+    ) -> List[Tuple[str, Tuple[float, float, float, float]]]:
+        result: List[Tuple[str, Tuple[float, float, float, float]]] = []
+        for criterion in rubric.extraction_criteria:
+            bbox = criterion.resolved_bounding_box
+            if criterion.is_comb_field and bbox:
+                result.append((criterion.field_name, bbox))
+        return result
+
+    @staticmethod
+    def _parse_comb_crop_text(crop_result: Dict[str, Any]) -> str:
+        ext_text = crop_result.get("extracted_text")
+        if ext_text:
+            return str(ext_text)
+        slots = crop_result.get("segmented_slots")
+        if not slots:
+            return ""
+        return "".join(
+            str(s.get("detected_character", ""))
+            for s in slots
+            if s.get("detected_character")
+        )
+
+    def extract(
+        self,
+        document_path: Optional[str] = None,
+        rubric: Optional[RubricSpec] = None,
+        pdf_path: Optional[str] = None,
+        document_b64: Optional[str] = None,
+        mime_type: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Synchronous primary extraction from document (PDF or image)."""
+        target_path, system_instruction, prompt = self._prepare_extraction_request(
+            document_path, rubric, pdf_path
+        )
+        assert rubric is not None
 
         logger.info(
             "Primary Extraction: Running model=%s, thinking_budget=0, temp=%.2f",
@@ -129,75 +168,104 @@ class Stage1Extractor:
             self.temperature,
         )
 
+        doc_kwargs: Dict[str, Any] = (
+            {"document_b64": document_b64, "mime_type": mime_type}
+            if document_b64 is not None
+            else {"document_path": target_path}
+        )
         candidate = self.client.generate_content(
             model=self.model,
             system_instruction=system_instruction,
             prompt=prompt,
-            document_path=target_path,
             thinking_budget=0,
             temperature=self.temperature,
             response_json=True,
+            **doc_kwargs,
         )
 
-        # Targeted ROI Intercept: Check for segmented_comb_box fields on image inputs
-        if self._is_image_file(target_path):
-            comb_fields = [
-                c for c in rubric.extraction_criteria
-                if (c.field_type == "segmented_comb_box" or getattr(c.syntactic_rules, "field_type", None) == "segmented_comb_box")
-                and (c.bounding_box or getattr(c.syntactic_rules, "bounding_box", None))
-            ]
-            for cf in comb_fields:
-                bbox = cf.bounding_box or getattr(cf.syntactic_rules, "bounding_box", None)
-                if bbox:
-                    try:
-                        crop_bytes = prepare_crop_payload(target_path, bbox)
-                        crop_b64 = base64.b64encode(crop_bytes).decode("utf-8")
-                        crop_sys, crop_prompt = self.build_cropped_comb_prompt(cf.field_name)
+        if not self._is_image_file(target_path):
+            return candidate
+        comb_fields = self._iter_comb_fields(rubric)
+        if not comb_fields:
+            return candidate
 
-                        logger.info("Primary Extraction: Running high-res comb crop extraction on field '%s'", cf.field_name)
-                        crop_result = self.client.generate_content(
-                            model=self.model,
-                            system_instruction=crop_sys,
-                            prompt=crop_prompt,
-                            document_b64=crop_b64,
-                            mime_type="image/png",
-                            thinking_budget=0,
-                            temperature=self.temperature,
-                            response_json=True,
-                        )
-                        ext_text = crop_result.get("extracted_text")
-                        if not ext_text and "segmented_slots" in crop_result:
-                            ext_text = "".join(
-                                str(s.get("detected_character", ""))
-                                for s in crop_result["segmented_slots"]
-                                if s.get("detected_character")
-                            )
-                        if ext_text:
-                            candidate[cf.field_name] = ext_text
-                    except Exception as e:
-                        logger.warning("Comb crop extraction failed for '%s': %s", cf.field_name, e)
+        try:
+            full_img = load_image(target_path)
+        except Exception as e:
+            logger.warning("Failed to load image for comb crop extraction: %s", e)
+            return candidate
+
+        for field_name, bbox in comb_fields:
+            try:
+                crop_bytes = prepare_crop_payload(full_img, bbox)
+                crop_b64 = base64.b64encode(crop_bytes).decode("utf-8")
+                crop_sys, crop_prompt = self.build_cropped_comb_prompt(field_name)
+
+                logger.info(
+                    "Primary Extraction: Running high-res comb crop extraction on field '%s'",
+                    field_name,
+                )
+                crop_result = self.client.generate_content(
+                    model=self.model,
+                    system_instruction=crop_sys,
+                    prompt=crop_prompt,
+                    document_b64=crop_b64,
+                    mime_type="image/png",
+                    thinking_budget=0,
+                    temperature=self.temperature,
+                    response_json=True,
+                )
+                ext_text = self._parse_comb_crop_text(crop_result)
+                if ext_text:
+                    candidate[field_name] = ext_text
+            except Exception as e:
+                logger.warning("Comb crop extraction failed for '%s': %s", field_name, e)
 
         return candidate
+
+    async def _extract_comb_field_async(
+        self,
+        full_img: Any,
+        field_name: str,
+        bbox: Tuple[float, float, float, float],
+    ) -> Tuple[str, Optional[str]]:
+        try:
+            crop_bytes = await asyncio.to_thread(prepare_crop_payload, full_img, bbox)
+            crop_b64 = base64.b64encode(crop_bytes).decode("utf-8")
+            crop_sys, crop_prompt = self.build_cropped_comb_prompt(field_name)
+
+            logger.info(
+                "Primary Extraction (Async): Running high-res comb crop extraction on field '%s'",
+                field_name,
+            )
+            crop_result = await self.client.generate_content_async(
+                model=self.model,
+                system_instruction=crop_sys,
+                prompt=crop_prompt,
+                document_b64=crop_b64,
+                mime_type="image/png",
+                thinking_budget=0,
+                temperature=self.temperature,
+                response_json=True,
+            )
+            return field_name, self._parse_comb_crop_text(crop_result) or None
+        except Exception as e:
+            logger.warning("Comb crop extraction failed for '%s': %s", field_name, e)
+            return field_name, None
 
     async def extract_async(
         self,
         document_path: Optional[str] = None,
         rubric: Optional[RubricSpec] = None,
         pdf_path: Optional[str] = None,
+        document_b64: Optional[str] = None,
+        mime_type: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Asynchronous primary extraction from document (PDF or image)."""
-        target_path = document_path or pdf_path
-        if not target_path:
-            raise ValueError("document_path or pdf_path must be provided")
-        if rubric is None:
-            raise ValueError("rubric must be provided")
-
-        system_instruction = self.build_system_instruction(rubric)
-        prompt = (
-            f"PRIMARY MULTIMODAL EXTRACTION:\n"
-            f"Extract all specified fields for document type '{rubric.document_type}' "
-            f"from the attached document according to the rubric criteria. Return valid JSON."
+        target_path, system_instruction, prompt = self._prepare_extraction_request(
+            document_path, rubric, pdf_path
         )
+        assert rubric is not None
 
         logger.info(
             "Primary Extraction (Async): Running model=%s, thinking_budget=0, temp=%.2f",
@@ -205,52 +273,38 @@ class Stage1Extractor:
             self.temperature,
         )
 
+        doc_kwargs: Dict[str, Any] = (
+            {"document_b64": document_b64, "mime_type": mime_type}
+            if document_b64 is not None
+            else {"document_path": target_path}
+        )
         candidate = await self.client.generate_content_async(
             model=self.model,
             system_instruction=system_instruction,
             prompt=prompt,
-            document_path=target_path,
             thinking_budget=0,
             temperature=self.temperature,
             response_json=True,
+            **doc_kwargs,
         )
 
-        # Targeted ROI Intercept: Check for segmented_comb_box fields on image inputs
-        if self._is_image_file(target_path):
-            comb_fields = [
-                c for c in rubric.extraction_criteria
-                if (c.field_type == "segmented_comb_box" or getattr(c.syntactic_rules, "field_type", None) == "segmented_comb_box")
-                and (c.bounding_box or getattr(c.syntactic_rules, "bounding_box", None))
-            ]
-            for cf in comb_fields:
-                bbox = cf.bounding_box or getattr(cf.syntactic_rules, "bounding_box", None)
-                if bbox:
-                    try:
-                        crop_bytes = await asyncio.to_thread(prepare_crop_payload, target_path, bbox)
-                        crop_b64 = base64.b64encode(crop_bytes).decode("utf-8")
-                        crop_sys, crop_prompt = self.build_cropped_comb_prompt(cf.field_name)
+        if not self._is_image_file(target_path):
+            return candidate
+        comb_fields = self._iter_comb_fields(rubric)
+        if not comb_fields:
+            return candidate
 
-                        logger.info("Primary Extraction (Async): Running high-res comb crop extraction on field '%s'", cf.field_name)
-                        crop_result = await self.client.generate_content_async(
-                            model=self.model,
-                            system_instruction=crop_sys,
-                            prompt=crop_prompt,
-                            document_b64=crop_b64,
-                            mime_type="image/png",
-                            thinking_budget=0,
-                            temperature=self.temperature,
-                            response_json=True,
-                        )
-                        ext_text = crop_result.get("extracted_text")
-                        if not ext_text and "segmented_slots" in crop_result:
-                            ext_text = "".join(
-                                str(s.get("detected_character", ""))
-                                for s in crop_result["segmented_slots"]
-                                if s.get("detected_character")
-                            )
-                        if ext_text:
-                            candidate[cf.field_name] = ext_text
-                    except Exception as e:
-                        logger.warning("Comb crop extraction failed for '%s': %s", cf.field_name, e)
+        try:
+            full_img = await asyncio.to_thread(load_image, target_path)
+        except Exception as e:
+            logger.warning("Failed to load image for comb crop extraction: %s", e)
+            return candidate
+
+        results = await asyncio.gather(
+            *(self._extract_comb_field_async(full_img, fn, bbox) for fn, bbox in comb_fields)
+        )
+        for field_name, ext_text in results:
+            if ext_text:
+                candidate[field_name] = ext_text
 
         return candidate

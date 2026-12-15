@@ -21,6 +21,18 @@ logger = logging.getLogger("pdf_consensus_evaluator.client")
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]*$")
 _LOCATION_RE = re.compile(r"^[A-Za-z0-9-]+$")
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_FENCE_OPEN_RE = re.compile(r"\A```(?:json)?\s*\n?")
+_FENCE_CLOSE_RE = re.compile(r"\n?\s*```\Z")
+_FENCE_EXTRACT_RE = re.compile(r"```(?:json)?\s*\n?([\s\S]*)\n?\s*```")
+
+
+def _first_env(*names: str) -> Optional[str]:
+    """Returns the first non-empty stripped environment variable value from names."""
+    for name in names:
+        val = (os.environ.get(name) or "").strip()
+        if val:
+            return val
+    return None
 
 
 class GeminiClient:
@@ -46,19 +58,14 @@ class GeminiClient:
                 raise ValueError("Explicit api_key must be a non-empty string.")
             self.api_key: Optional[str] = api_key.strip()
         else:
-            self.api_key = None
-            for env_var in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "CLOUD_ML_API_KEY"):
-                val = (os.environ.get(env_var) or "").strip()
-                if val:
-                    self.api_key = val
-                    break
+            self.api_key = _first_env("GEMINI_API_KEY", "GOOGLE_API_KEY", "CLOUD_ML_API_KEY")
 
         if base_url is not None:
             raw_base_url = base_url.strip() if isinstance(base_url, str) else ""
             if not raw_base_url:
                 raise ValueError("Explicit base_url must be a non-empty http:// or https:// URL.")
         else:
-            raw_base_url = (os.environ.get("GEMINI_API_BASE_URL") or "").strip() or self.DEFAULT_BASE_URL
+            raw_base_url = _first_env("GEMINI_API_BASE_URL") or self.DEFAULT_BASE_URL
 
         parsed_base = urlparse(raw_base_url)
         if parsed_base.scheme not in ("http", "https") or not parsed_base.netloc:
@@ -67,11 +74,8 @@ class GeminiClient:
             )
         self.base_url = raw_base_url.rstrip("/")
 
-        self.location = (
-            (os.environ.get("GOOGLE_CLOUD_LOCATION") or "").strip()
-            or (os.environ.get("VERTEX_LOCATION") or "").strip()
-            or "us-central1"
-        )
+        self.location = _first_env("GOOGLE_CLOUD_LOCATION", "VERTEX_LOCATION") or "us-central1"
+        self._adc_project_id: Optional[str] = None
 
         # Only resolve ambient ADC/gcloud credentials when API key auth is not selected
         if self.api_key:
@@ -79,13 +83,11 @@ class GeminiClient:
             self.project_id: Optional[str] = None
         else:
             self.oauth_token = (
-                (os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN") or "").strip()
-                or (os.environ.get("ACCESS_TOKEN") or "").strip()
+                _first_env("GOOGLE_OAUTH_ACCESS_TOKEN", "ACCESS_TOKEN")
                 or self._resolve_access_token()
             )
             self.project_id = (
-                (os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
-                or (os.environ.get("VERTEX_PROJECT") or "").strip()
+                _first_env("GOOGLE_CLOUD_PROJECT", "VERTEX_PROJECT")
                 or self._resolve_project_id()
             )
 
@@ -93,15 +95,37 @@ class GeminiClient:
         self.max_retries = max_retries
         self.backoff_factor = backoff_factor
 
+    @staticmethod
+    def _run_gcloud(*args: str) -> Optional[str]:
+        """Invokes gcloud resolved via shutil.which (handles Windows .cmd wrappers)."""
+        gcloud_bin = shutil.which("gcloud")
+        if not gcloud_bin:
+            return None
+        try:
+            result = subprocess.run(
+                [gcloud_bin, *args],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            output = result.stdout.strip()
+            if result.returncode == 0 and output:
+                return output
+        except Exception:
+            pass
+        return None
+
     def _resolve_access_token(self) -> Optional[str]:
         """Attempts to dynamically obtain an OAuth access token from the environment."""
         try:
             import google.auth
             import google.auth.transport.requests
 
-            credentials, _ = google.auth.default(
+            credentials, default_project = google.auth.default(
                 scopes=["https://www.googleapis.com/auth/cloud-platform"]
             )
+            if default_project:
+                self._adc_project_id = default_project
             auth_req = google.auth.transport.requests.Request()
             credentials.refresh(auth_req)
             if credentials.token:
@@ -109,32 +133,12 @@ class GeminiClient:
         except Exception:
             pass
 
-        gcloud_bin = shutil.which("gcloud")
-        if not gcloud_bin:
-            return None
-
-        try:
-            result = subprocess.run(
-                [gcloud_bin, "auth", "print-access-token"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip()
-        except Exception:
-            pass
-
-        return None
+        return self._run_gcloud("auth", "print-access-token")
 
     def _resolve_project_id(self) -> Optional[str]:
         """Attempts to dynamically obtain the Cloud Project ID."""
-        project = (
-            (os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
-            or (os.environ.get("VERTEX_PROJECT") or "").strip()
-        )
-        if project:
-            return project
+        if self._adc_project_id:
+            return self._adc_project_id
 
         try:
             import google.auth
@@ -147,22 +151,9 @@ class GeminiClient:
         except Exception:
             pass
 
-        gcloud_bin = shutil.which("gcloud")
-        if not gcloud_bin:
-            return None
-
-        try:
-            result = subprocess.run(
-                [gcloud_bin, "config", "get-value", "project"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode == 0 and result.stdout.strip() and "(unset)" not in result.stdout:
-                return result.stdout.strip()
-        except Exception:
-            pass
-
+        project = self._run_gcloud("config", "get-value", "project")
+        if project and "(unset)" not in project:
+            return project
         return None
 
     SUPPORTED_MIME_TYPES = {
@@ -207,13 +198,71 @@ class GeminiClient:
 
     def encode_pdf(self, pdf_path: str) -> Tuple[str, str]:
         """Encodes PDF file to base64 string and returns (base64_data, mime_type). Backward-compatible alias."""
-        return self.encode_document(pdf_path, mime_type="application/pdf" if pdf_path.lower().endswith(".pdf") else None)
+        return self.encode_document(pdf_path)
+
+    def discover_models(self, timeout: float = 2.0) -> List[str]:
+        """Lists generateContent-capable Gemini models using the client's auth precedence."""
+        # Match generateContent auth precedence: API key -> Vertex OAuth -> Direct OAuth
+        if self.api_key:
+            return self._fetch_generativelanguage_models(
+                headers={"x-goog-api-key": self.api_key},
+                timeout=timeout,
+            )
+        if (
+            self.project_id
+            and self.oauth_token
+            and _PROJECT_ID_RE.fullmatch(self.project_id)
+            and _LOCATION_RE.fullmatch(self.location)
+        ):
+            url = (
+                f"https://{self.location}-aiplatform.googleapis.com/v1beta1/"
+                f"publishers/google/models"
+            )
+            headers = {
+                "Authorization": f"Bearer {self.oauth_token}",
+                "x-goog-user-project": self.project_id,
+            }
+            resp = requests.get(url, params={"pageSize": 100}, headers=headers, timeout=timeout)
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+            return [
+                str(item.get("name", ""))
+                for item in (payload.get("publisherModels") or [])
+                if "gemini" in str(item.get("name", "")).lower()
+            ]
+        if self.oauth_token:
+            return self._fetch_generativelanguage_models(
+                headers={"Authorization": f"Bearer {self.oauth_token}"},
+                timeout=timeout,
+            )
+        return []
+
+    def _fetch_generativelanguage_models(
+        self,
+        headers: Dict[str, str],
+        timeout: float,
+    ) -> List[str]:
+        resp = requests.get(
+            self.base_url,
+            params={"pageSize": 100},
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+        discovered: List[str] = []
+        for item in payload.get("models") or []:
+            name = str(item.get("name", ""))
+            methods = item.get("supportedGenerationMethods") or []
+            if ("generateContent" in methods or not methods) and "gemini" in name.lower():
+                discovered.append(name)
+        return discovered
 
     def _build_endpoint_and_headers(self, model: str) -> Tuple[str, Dict[str, str]]:
         """Constructs the appropriate API endpoint URL and authentication headers."""
-        cleaned_model = (model or "").strip()
-        if cleaned_model.startswith("models/"):
-            cleaned_model = cleaned_model[len("models/") :]
+        cleaned_model = (model or "").strip().removeprefix("models/")
         if not cleaned_model or not _MODEL_ID_RE.fullmatch(cleaned_model):
             raise ValueError(f"Invalid model identifier: {model!r}")
 
@@ -248,6 +297,58 @@ class GeminiClient:
             "provide an OAuth access token, or log in via Application Default Credentials."
         )
 
+    def _build_request_payload(
+        self,
+        system_instruction: Optional[str],
+        prompt: str,
+        target_path: Optional[str],
+        target_b64: Optional[str],
+        mime_type: Optional[str],
+        thinking_budget: int,
+        temperature: float,
+        response_json: bool,
+    ) -> Dict[str, Any]:
+        parts: List[Dict[str, Any]] = []
+        if target_path:
+            b64_data, detected_mime = self.encode_document(target_path, mime_type=mime_type)
+            parts.append({"inlineData": {"mimeType": detected_mime, "data": b64_data}})
+        elif target_b64:
+            parts.append({
+                "inlineData": {
+                    "mimeType": mime_type or "application/pdf",
+                    "data": target_b64,
+                }
+            })
+        parts.append({"text": prompt})
+
+        generation_config: Dict[str, Any] = {"temperature": temperature}
+        if response_json:
+            generation_config["responseMimeType"] = "application/json"
+        if thinking_budget is not None:
+            generation_config["thinkingConfig"] = {"thinkingBudget": thinking_budget}
+
+        payload: Dict[str, Any] = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": generation_config,
+        }
+        if system_instruction:
+            payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+        return payload
+
+    def _extract_response_result(self, data: Any, response_json: bool) -> Dict[str, Any]:
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"Expected JSON object in Gemini API response, got {type(data).__name__}"
+            )
+        candidates = data.get("candidates", [])
+        if not candidates:
+            raise ValueError("No candidates returned from Gemini API response.")
+        content_parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in content_parts if isinstance(p, dict))
+        if not response_json:
+            return {"text": text}
+        return self._clean_and_parse_json(text)
+
     def generate_content(
         self,
         model: str,
@@ -264,84 +365,30 @@ class GeminiClient:
     ) -> Dict[str, Any]:
         """Synchronous generation call with retries and structured payload handling."""
         endpoint, headers = self._build_endpoint_and_headers(model)
-
-        parts: List[Dict[str, Any]] = []
-
-        target_path = document_path or pdf_path
-        target_b64 = document_b64 or pdf_b64
-
-        if target_path:
-            b64_data, detected_mime = self.encode_document(target_path, mime_type=mime_type)
-            parts.append({
-                "inlineData": {
-                    "mimeType": detected_mime,
-                    "data": b64_data,
-                }
-            })
-        elif target_b64:
-            parts.append({
-                "inlineData": {
-                    "mimeType": mime_type or "application/pdf",
-                    "data": target_b64,
-                }
-            })
-
-        parts.append({"text": prompt})
-
-        generation_config: Dict[str, Any] = {
-            "temperature": temperature,
-        }
-
-        if response_json:
-            generation_config["responseMimeType"] = "application/json"
-
-        # Thinking configuration
-        if thinking_budget is not None:
-            generation_config["thinkingConfig"] = {
-                "thinkingBudget": thinking_budget
-            }
-
-        payload: Dict[str, Any] = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": parts,
-                }
-            ],
-            "generationConfig": generation_config,
-        }
-
-        if system_instruction:
-            payload["systemInstruction"] = {
-                "parts": [{"text": system_instruction}]
-            }
+        payload = self._build_request_payload(
+            system_instruction=system_instruction,
+            prompt=prompt,
+            target_path=document_path or pdf_path,
+            target_b64=document_b64 or pdf_b64,
+            mime_type=mime_type,
+            thinking_budget=thinking_budget,
+            temperature=temperature,
+            response_json=response_json,
+        )
+        payload_bytes = json.dumps(payload, allow_nan=False).encode("utf-8")
 
         last_error: Optional[Exception] = None
         for attempt in range(1, self.max_retries + 1):
             try:
                 response = requests.post(
                     endpoint,
-                    json=payload,
+                    data=payload_bytes,
                     headers=headers,
                     timeout=self.timeout,
                 )
 
                 if response.status_code == 200:
-                    data = response.json()
-                    if not isinstance(data, dict):
-                        raise ValueError(
-                            f"Expected JSON object in Gemini API response, got {type(data).__name__}"
-                        )
-                    candidates = data.get("candidates", [])
-                    if not candidates:
-                        raise ValueError("No candidates returned from Gemini API response.")
-                    content_parts = candidates[0].get("content", {}).get("parts", [])
-                    text = "".join(
-                        p.get("text", "") for p in content_parts if isinstance(p, dict)
-                    )
-                    if not response_json:
-                        return {"text": text}
-                    return self._clean_and_parse_json(text)
+                    return self._extract_response_result(response.json(), response_json)
 
                 body_snippet = str(getattr(response, "text", ""))[:300]
                 if response.status_code in (429, 500, 502, 503, 504):
@@ -407,30 +454,34 @@ class GeminiClient:
             response_json=response_json,
         )
 
+    @staticmethod
+    def _decode_json_relaxed(text: str) -> Any:
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            pass
+
+        candidate = text
+        if candidate.startswith("```"):
+            candidate = _FENCE_OPEN_RE.sub("", candidate)
+            candidate = _FENCE_CLOSE_RE.sub("", candidate).strip()
+        else:
+            fence_match = _FENCE_EXTRACT_RE.search(candidate)
+            if fence_match:
+                candidate = fence_match.group(1).strip()
+
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            brace_idx = text.find("{")
+            if brace_idx == -1:
+                raise
+            parsed, _ = json.JSONDecoder().raw_decode(text, brace_idx)
+            return parsed
+
     def _clean_and_parse_json(self, raw_text: str) -> Dict[str, Any]:
         """Strips optional markdown fences or preamble and parses a JSON object safely."""
-        text = raw_text.strip()
-        parsed: Any = None
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            candidate = text
-            if candidate.startswith("```"):
-                candidate = re.sub(r"\A```(?:json)?\s*\n?", "", candidate)
-                candidate = re.sub(r"\n?\s*```\Z", "", candidate).strip()
-            else:
-                fence_match = re.search(r"```(?:json)?\s*\n?([\s\S]*)\n?\s*```", candidate)
-                if fence_match:
-                    candidate = fence_match.group(1).strip()
-
-            try:
-                parsed = json.loads(candidate)
-            except json.JSONDecodeError:
-                brace_idx = text.find("{")
-                if brace_idx == -1:
-                    raise
-                parsed, _ = json.JSONDecoder().raw_decode(text, brace_idx)
-
+        parsed = self._decode_json_relaxed(raw_text.strip())
         if not isinstance(parsed, dict):
             raise ValueError(
                 f"Expected JSON object (dict) from Gemini response, got {type(parsed).__name__}"

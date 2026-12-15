@@ -10,7 +10,12 @@ import os
 import sys
 from typing import Any, Dict, Optional
 
-from pdf_consensus_evaluator.models import RubricSpec
+from pdf_consensus_evaluator.models import (
+    DEFAULT_MODEL,
+    DEFAULT_THINKING_BUDGET,
+    PipelineReport,
+    RubricSpec,
+)
 from pdf_consensus_evaluator.pipeline import ExtractionConsensusPipeline
 
 
@@ -24,10 +29,8 @@ def setup_logging(verbose: bool = False) -> None:
     )
 
 
-def parse_args(args: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Multi-Agent Document/PDF Extraction & Consensus Evaluator with LLM Judges"
-    )
+def add_common_cli_args(parser: argparse.ArgumentParser) -> None:
+    """Registers CLI arguments shared between pdf-consensus-eval and evaluate_candidate."""
     parser.add_argument(
         "--document",
         "--pdf",
@@ -42,12 +45,6 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         type=str,
         required=True,
         help="Path to the JSON rubric specification file",
-    )
-    parser.add_argument(
-        "--candidate-json",
-        type=str,
-        default=None,
-        help="Optional path to pre-extracted candidate JSON to evaluate",
     )
     parser.add_argument(
         "--output",
@@ -73,22 +70,16 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         help="Gemini API Key (or set GEMINI_API_KEY environment variable)",
     )
     parser.add_argument(
-        "--extractor-model",
-        type=str,
-        default="gemini-3.8-flash",
-        help="Model for primary extraction (default: gemini-3.8-flash)",
-    )
-    parser.add_argument(
         "--judge-model",
         type=str,
-        default="gemini-3.8-flash",
-        help="Model for judge panel (default: gemini-3.8-flash)",
+        default=DEFAULT_MODEL,
+        help=f"Model for judge panel (default: {DEFAULT_MODEL})",
     )
     parser.add_argument(
         "--thinking-budget",
         type=int,
-        default=2048,
-        help="Reasoning budget token count for judges (default: 2048)",
+        default=DEFAULT_THINKING_BUDGET,
+        help=f"Reasoning budget token count for judges (default: {DEFAULT_THINKING_BUDGET})",
     )
     parser.add_argument(
         "--num-judges",
@@ -107,6 +98,25 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         "-v",
         action="store_true",
         help="Enable detailed debug logging",
+    )
+
+
+def parse_args(args: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Multi-Agent Document/PDF Extraction & Consensus Evaluator with LLM Judges"
+    )
+    add_common_cli_args(parser)
+    parser.add_argument(
+        "--candidate-json",
+        type=str,
+        default=None,
+        help="Optional path to pre-extracted candidate JSON to evaluate",
+    )
+    parser.add_argument(
+        "--extractor-model",
+        type=str,
+        default=DEFAULT_MODEL,
+        help=f"Model for primary extraction (default: {DEFAULT_MODEL})",
     )
     return parser.parse_args(args)
 
@@ -160,10 +170,50 @@ def resolve_dashboard_path(args: argparse.Namespace) -> Optional[str]:
     if args.dashboard:
         return args.dashboard
     if args.output:
-        if args.output.endswith(".json"):
-            return args.output[:-5] + "_dashboard.html"
-        return f"{args.output}_dashboard.html"
+        return f"{args.output.removesuffix('.json')}_dashboard.html"
     return "dashboard.html"
+
+
+def write_report_and_dashboard(
+    report: PipelineReport,
+    args: argparse.Namespace,
+    rubric: RubricSpec,
+    logger: logging.Logger,
+) -> bool:
+    """Writes JSON report (file or stdout) and optional HTML dashboard."""
+    json_output = report.to_json(indent=2)
+
+    if args.output:
+        try:
+            output_dir = os.path.dirname(os.path.abspath(args.output))
+            os.makedirs(output_dir, exist_ok=True)
+            with open(args.output, "w", encoding="utf-8") as f:
+                f.write(json_output)
+            logger.info("Report successfully saved to: %s", args.output)
+        except Exception as e:
+            logger.error("Failed to write output report: %s", e)
+            return False
+    else:
+        print(json_output)
+
+    dashboard_path = resolve_dashboard_path(args)
+    if dashboard_path:
+        try:
+            from pdf_consensus_evaluator.dashboard_generator import generate_dashboard_html
+
+            generate_dashboard_html(
+                report=report,
+                document_path=args.document,
+                rubric=rubric,
+                output_html_path=dashboard_path,
+                api_key=args.api_key,
+            )
+            logger.info("Interactive UI Dashboard saved to: %s", dashboard_path)
+        except Exception as e:
+            logger.error("Failed to generate dashboard HTML: %s", e)
+            return False
+
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -206,37 +256,8 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("Pipeline execution failed: %s", e, exc_info=args.verbose)
         return 1
 
-    json_output = report.to_json(indent=2)
-
-    if args.output:
-        try:
-            output_dir = os.path.dirname(os.path.abspath(args.output))
-            os.makedirs(output_dir, exist_ok=True)
-            with open(args.output, "w", encoding="utf-8") as f:
-                f.write(json_output)
-            logger.info("Report successfully saved to: %s", args.output)
-        except Exception as e:
-            logger.error("Failed to write output report: %s", e)
-            return 1
-    else:
-        print(json_output)
-
-    dashboard_path = resolve_dashboard_path(args)
-    if dashboard_path:
-        try:
-            from pdf_consensus_evaluator.dashboard_generator import generate_dashboard_html
-
-            generate_dashboard_html(
-                report=report,
-                document_path=args.document,
-                rubric=rubric,
-                output_html_path=dashboard_path,
-                api_key=args.api_key,
-            )
-            logger.info("Interactive UI Dashboard saved to: %s", dashboard_path)
-        except Exception as e:
-            logger.error("Failed to generate dashboard HTML: %s", e)
-            return 1
+    if not write_report_and_dashboard(report, args, rubric, logger):
+        return 1
 
     # Write summary to stderr when report JSON is written to stdout so piping (`| jq`) stays valid
     summary_stream = sys.stdout if args.output else sys.stderr

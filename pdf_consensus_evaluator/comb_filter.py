@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import math
+import os
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -37,19 +38,39 @@ IMAGE_EXTENSIONS = (
 
 DEFAULT_PADDING_RATIO = 0.03
 
+_DARK_PIXEL_THRESHOLD = 180
+_TICK_DARK_THRESHOLD = 210
+_MIN_COMB_ROW_HEIGHT = 15
+_MAX_COMB_ROW_RATIO = 0.12
+_ACTIVE_COL_DENSITY = 0.02
+_ROW_ENTRY_DENSITY = 0.01
+_ROW_EXIT_DENSITY = 0.005
 
-def _ensure_bgr(arr: np.ndarray) -> np.ndarray:
+
+def is_image_file(file_path: str) -> bool:
+    """Returns True if file_path has a supported raster image extension."""
+    return os.path.splitext(file_path)[1].lower() in IMAGE_EXTENSIONS
+
+
+def _pil_to_bgr(pil_img: Image.Image) -> np.ndarray:
+    """Converts a PIL Image to a contiguous 3-channel BGR NumPy array."""
+    rgb = np.array(pil_img.convert("RGB"))
+    return rgb[:, :, ::-1].copy()
+
+
+def _ensure_bgr(arr: np.ndarray, *, copy: bool = True) -> np.ndarray:
     """Normalizes 2D grayscale, single-channel, or 4-channel arrays into 3-channel BGR."""
     if arr.ndim == 2:
-        return np.stack([arr, arr, arr], axis=-1).copy()
+        return np.stack([arr, arr, arr], axis=-1)
     if arr.ndim == 3:
         channels = arr.shape[2]
         if channels == 3:
-            return arr.copy()
+            return arr.copy() if copy else arr
         if channels == 1:
             return np.repeat(arr, 3, axis=2)
         if channels == 4:
-            return arr[:, :, :3].copy()
+            sliced = arr[:, :, :3]
+            return sliced.copy() if copy else sliced
     raise ValueError(f"Unsupported image array shape: {arr.shape}")
 
 
@@ -79,10 +100,14 @@ def _validate_bbox_norm(bbox_norm: Tuple[float, float, float, float]) -> Tuple[f
     return (ymin, xmin, ymax, xmax)
 
 
-def load_image(source: Union[str, bytes, np.ndarray, Image.Image]) -> np.ndarray:
-    """Loads an image from a file path, byte buffer, PIL Image, or NumPy array into BGR format."""
+def _load_bgr(
+    source: Union[str, bytes, np.ndarray, Image.Image],
+    *,
+    copy: bool = True,
+) -> np.ndarray:
+    """Internal image loader supporting zero-copy ndarray views for read-only callers."""
     if isinstance(source, np.ndarray):
-        return _ensure_bgr(source)
+        return _ensure_bgr(source, copy=copy)
     if isinstance(source, bytes):
         if HAS_CV2:
             nparr = np.frombuffer(source, np.uint8)
@@ -90,20 +115,39 @@ def load_image(source: Union[str, bytes, np.ndarray, Image.Image]) -> np.ndarray
             if img is not None:
                 return img
         with Image.open(io.BytesIO(source)) as pil_img:
-            rgb = np.array(pil_img.convert("RGB"))
-        return rgb[:, :, ::-1].copy()
+            return _pil_to_bgr(pil_img)
     if isinstance(source, str):
         if HAS_CV2:
             img = cv2.imread(source)
             if img is not None:
                 return img
         with Image.open(source) as pil_img:
-            rgb = np.array(pil_img.convert("RGB"))
-        return rgb[:, :, ::-1].copy()
+            return _pil_to_bgr(pil_img)
     if isinstance(source, Image.Image):
-        rgb = np.array(source.convert("RGB"))
-        return rgb[:, :, ::-1].copy()
+        return _pil_to_bgr(source)
     raise TypeError(f"Unsupported image source type: {type(source)}")
+
+
+def load_image(source: Union[str, bytes, np.ndarray, Image.Image]) -> np.ndarray:
+    """Loads an image from a file path, byte buffer, PIL Image, or NumPy array into BGR format."""
+    return _load_bgr(source, copy=True)
+
+
+def _binary_open_vertical(mask: np.ndarray, min_run: int) -> np.ndarray:
+    """1D vertical binary morphological opening in pure NumPy (mirrors OpenCV MORPH_OPEN)."""
+    if min_run <= 1:
+        return mask.copy()
+    h, w = mask.shape
+    if min_run > h:
+        return np.zeros((h, w), dtype=bool)
+    prefix = np.empty((h + 1, w), dtype=np.int32)
+    prefix[0] = 0
+    np.cumsum(mask, axis=0, out=prefix[1:])
+    full_windows = (prefix[min_run:] - prefix[:-min_run]) == min_run
+    diff = np.zeros((h + 1, w), dtype=np.int32)
+    diff[: h - min_run + 1] += full_windows
+    diff[min_run:] -= full_windows
+    return np.cumsum(diff[:-1], axis=0) > 0
 
 
 def crop_field_roi(
@@ -124,7 +168,7 @@ def crop_field_roi(
         High-resolution cropped BGR NumPy array.
     """
     ymin, xmin, ymax, xmax = _validate_bbox_norm(bbox_norm)
-    img_bgr = load_image(image)
+    img_bgr = _load_bgr(image, copy=False)
     h, w = img_bgr.shape[:2]
     if h == 0 or w == 0:
         raise ValueError(f"Cannot crop empty image with shape {img_bgr.shape}")
@@ -162,11 +206,11 @@ def suppress_vertical_ticks(
     Operates on both black ink and gray/black template lines. Differentiates thin vertical
     linear segments (comb ticks and cell dividers) from curved and thick pen strokes.
     """
-    normalized = _ensure_bgr(img_bgr)
+    normalized = _ensure_bgr(img_bgr, copy=False)
 
     if HAS_CV2:
         gray = cv2.cvtColor(normalized, cv2.COLOR_BGR2GRAY)
-        _, thresh = cv2.threshold(gray, 210, 255, cv2.THRESH_BINARY_INV)
+        _, thresh = cv2.threshold(gray, _TICK_DARK_THRESHOLD, 255, cv2.THRESH_BINARY_INV)
         kernel_v = cv2.getStructuringElement(cv2.MORPH_RECT, (1, min_tick_height))
         kernel_h = cv2.getStructuringElement(cv2.MORPH_RECT, (max_tick_width + 1, 1))
         v_open = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel_v)
@@ -176,23 +220,11 @@ def suppress_vertical_ticks(
         cleaned[pure_ticks > 0] = [255, 255, 255]
         return cleaned
 
-    gray = np.mean(normalized, axis=2).astype(np.uint8)
-    is_dark = gray < 210
-    h, w = is_dark.shape
-
-    v_run = np.zeros((h, w), dtype=np.int32)
-    for r in range(h):
-        v_run[r] = np.where(is_dark[r], v_run[r - 1] + 1 if r > 0 else 1, 0)
-    for r in range(h - 2, -1, -1):
-        v_run[r] = np.where(is_dark[r] & (v_run[r + 1] > v_run[r]), v_run[r + 1], v_run[r])
-
-    h_run = np.zeros((h, w), dtype=np.int32)
-    for c in range(w):
-        h_run[:, c] = np.where(is_dark[:, c], h_run[:, c - 1] + 1 if c > 0 else 1, 0)
-    for c in range(w - 2, -1, -1):
-        h_run[:, c] = np.where(is_dark[:, c] & (h_run[:, c + 1] > h_run[:, c]), h_run[:, c + 1], h_run[:, c])
-
-    tick_mask = (v_run >= min_tick_height) & (h_run <= max_tick_width)
+    # Pure-NumPy fallback mirrors OpenCV MORPH_OPEN without float64 mean upcasting
+    is_dark = normalized.sum(axis=2, dtype=np.uint16) < (_TICK_DARK_THRESHOLD * 3)
+    v_open = _binary_open_vertical(is_dark, min_tick_height)
+    h_open = _binary_open_vertical(is_dark.T, max_tick_width + 1).T
+    tick_mask = v_open & ~h_open
     cleaned = normalized.copy()
     cleaned[tick_mask] = 255
     return cleaned
@@ -209,7 +241,7 @@ def suppress_comb_lines(
 
     Handles both colored pen ink (e.g., blue/purple) and black ballpoint ink.
     """
-    img_bgr = load_image(crop_bgr)
+    img_bgr = _load_bgr(crop_bgr, copy=False)
 
     if HAS_CV2:
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
@@ -223,17 +255,13 @@ def suppress_comb_lines(
 
     colored_ink_mask = (s > saturation_threshold) & (v < value_threshold)
 
+    target = img_bgr
     if np.sum(colored_ink_mask) >= 30:
-        cleaned = np.full_like(img_bgr, 255)
-        cleaned[colored_ink_mask] = img_bgr[colored_ink_mask]
-        return suppress_vertical_ticks(
-            cleaned,
-            min_tick_height=min_tick_height,
-            max_tick_width=max_tick_width,
-        )
+        target = np.full_like(img_bgr, 255)
+        target[colored_ink_mask] = img_bgr[colored_ink_mask]
 
     return suppress_vertical_ticks(
-        img_bgr,
+        target,
         min_tick_height=min_tick_height,
         max_tick_width=max_tick_width,
     )
@@ -244,24 +272,23 @@ def auto_detect_comb_rois(
     min_width_ratio: float = 0.08,
 ) -> List[Tuple[float, float, float, float]]:
     """Automatically locates candidate segmented comb box or grid ROIs on a form image."""
-    img_bgr = load_image(image)
+    img_bgr = _load_bgr(image, copy=False)
     h, w = img_bgr.shape[:2]
     if h == 0 or w == 0:
         return []
 
-    gray = np.mean(img_bgr, axis=2).astype(np.uint8)
-    is_dark = gray < 180
+    is_dark = img_bgr.sum(axis=2, dtype=np.uint16) < (_DARK_PIXEL_THRESHOLD * 3)
 
     rois: List[Tuple[float, float, float, float]] = []
     row_density = np.mean(is_dark, axis=1)
 
     def _emit_if_candidate(start_r: int, end_r: int) -> None:
         row_h = end_r - start_r
-        if not (15 <= row_h <= int(h * 0.12)):
+        if not (_MIN_COMB_ROW_HEIGHT <= row_h <= int(h * _MAX_COMB_ROW_RATIO)):
             return
         sub = is_dark[start_r:end_r, :]
         col_proj = np.mean(sub, axis=0)
-        active_cols = np.where(col_proj > 0.02)[0]
+        active_cols = np.where(col_proj > _ACTIVE_COL_DENSITY)[0]
         if len(active_cols) == 0:
             return
         c_start, c_end = active_cols[0], active_cols[-1]
@@ -275,10 +302,10 @@ def auto_detect_comb_rois(
     in_row = False
     start_r = 0
     for r in range(h):
-        if row_density[r] > 0.01 and not in_row:
+        if row_density[r] > _ROW_ENTRY_DENSITY and not in_row:
             in_row = True
             start_r = r
-        elif row_density[r] <= 0.005 and in_row:
+        elif row_density[r] <= _ROW_EXIT_DENSITY and in_row:
             in_row = False
             _emit_if_candidate(start_r, r)
 
@@ -300,13 +327,13 @@ def prepare_crop_payload(
     Defaults to 3% contextual padding (padding_ratio=0.03) unless padding_px or
     padding_ratio is explicitly specified.
     """
-    img_bgr = load_image(full_image_bgr)
-    if padding_ratio is None and padding_px is None:
-        raw_crop = crop_field_roi(img_bgr, bbox_norm, padding_ratio=DEFAULT_PADDING_RATIO)
-    elif padding_ratio is not None:
-        raw_crop = crop_field_roi(img_bgr, bbox_norm, padding_ratio=padding_ratio)
-    else:
-        raw_crop = crop_field_roi(img_bgr, bbox_norm, padding_px=padding_px)
+    resolved_ratio = DEFAULT_PADDING_RATIO if (padding_ratio is None and padding_px is None) else padding_ratio
+    raw_crop = crop_field_roi(
+        full_image_bgr,
+        bbox_norm,
+        padding_px=0 if padding_px is None else padding_px,
+        padding_ratio=resolved_ratio,
+    )
 
     filtered_crop = suppress_comb_lines(raw_crop)
 

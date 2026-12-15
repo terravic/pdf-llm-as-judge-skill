@@ -12,8 +12,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pdf_consensus_evaluator.models import (
     CheckResult,
+    DEFAULT_MODEL,
+    DEFAULT_THINKING_BUDGET,
     ExceptionDetail,
+    FailureMode,
     FieldConsensus,
+    JudgeEvaluation,
     JudgeReport,
     PipelineReport,
     RoutingAction,
@@ -24,10 +28,21 @@ from pdf_consensus_evaluator.models import (
 logger = logging.getLogger("pdf_consensus_evaluator.stage3")
 
 
+_WHITESPACE_RE = re.compile(r"\s+")
 _PADDED_SLASH_DATE_RE = re.compile(r"^(\d{2})/(\d{2})/(\d{4})$")
 _UNPADDED_SLASH_DATE_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
 _PADDED_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _UNPADDED_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+
+
+def _enum_value(val: Any) -> str:
+    return val.value if hasattr(val, "value") else str(val)
+
+
+def _validate_ratio(name: str, value: float) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or not (0.0 <= value <= 1.0):
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
+    return float(value)
 
 
 def normalize_comparable_value(val: Any) -> str:
@@ -41,7 +56,7 @@ def normalize_comparable_value(val: Any) -> str:
     if isinstance(val, (dict, list)):
         return json.dumps(val, sort_keys=True, default=str).strip()
 
-    return re.sub(r"\s+", " ", str(val).strip())
+    return _WHITESPACE_RE.sub(" ", str(val).strip())
 
 
 def _strict_equal(a: Any, b: Any) -> bool:
@@ -101,8 +116,8 @@ def is_value_equivalent(candidate: Any, proposed: Any) -> bool:
     if isinstance(candidate, (dict, list)):
         return _strict_equal(candidate, proposed)
     if isinstance(candidate, str):
-        cand_clean = re.sub(r"\s+", " ", candidate.strip())
-        prop_clean = re.sub(r"\s+", " ", proposed.strip())
+        cand_clean = _WHITESPACE_RE.sub(" ", candidate.strip())
+        prop_clean = _WHITESPACE_RE.sub(" ", proposed.strip())
         if cand_clean == prop_clean and cand_clean != "":
             return True
         return _is_canonical_date_vs_unpadded(cand_clean, prop_clean)
@@ -117,28 +132,81 @@ class ConsensusEngine:
         min_pass_ratio: float = 0.8,  # Default 4/5 (0.8) for auto-accept
         contested_min_ratio: float = 0.5,  # 3/5 (0.6) is contested HITL
     ):
-        if isinstance(min_pass_ratio, bool) or not math.isfinite(min_pass_ratio) or not (0.0 <= min_pass_ratio <= 1.0):
-            raise ValueError(f"min_pass_ratio must be a finite float in [0.0, 1.0], got {min_pass_ratio!r}")
-        if (
-            isinstance(contested_min_ratio, bool)
-            or not math.isfinite(contested_min_ratio)
-            or not (0.0 <= contested_min_ratio <= 1.0)
-        ):
-            raise ValueError(
-                f"contested_min_ratio must be a finite float in [0.0, 1.0], got {contested_min_ratio!r}"
-            )
-        self.min_pass_ratio = float(min_pass_ratio)
-        self.contested_min_ratio = float(contested_min_ratio)
+        self.min_pass_ratio = _validate_ratio("min_pass_ratio", min_pass_ratio)
+        self.contested_min_ratio = _validate_ratio("contested_min_ratio", contested_min_ratio)
 
-    def evaluate_field(
+    def _classify_consensus(
+        self,
+        passes: int,
+        total_judges: int,
+        ratio: float,
+        candidate_value: Any,
+    ) -> Tuple[StatusClassification, str, RoutingAction, Optional[Any]]:
+        # Unified ratio-based classification honoring configured min_pass_ratio for all panel sizes
+        if passes == total_judges:
+            confidence = (
+                "Very High Confidence (>=98%)"
+                if total_judges >= 5
+                else f"Unanimous Pass ({passes}/{total_judges})"
+            )
+            return (
+                StatusClassification.UNANIMOUS_PASS,
+                confidence,
+                RoutingAction.AUTO_ACCEPT,
+                candidate_value,
+            )
+        if ratio >= self.min_pass_ratio:
+            confidence = (
+                "High Confidence (90-95%)"
+                if total_judges >= 5
+                else f"Majority Pass ({passes}/{total_judges})"
+            )
+            return (
+                StatusClassification.MAJORITY_PASS,
+                confidence,
+                RoutingAction.AUTO_ACCEPT_WITH_WARNING,
+                candidate_value,
+            )
+        if ratio >= self.contested_min_ratio:
+            confidence = (
+                "Split Verdict (approx 60%)"
+                if total_judges == 5 and passes == 3
+                else f"Split Verdict ({passes}/{total_judges})"
+            )
+            return (
+                StatusClassification.CONTESTED,
+                confidence,
+                RoutingAction.ROUTE_TO_HITL,
+                None,
+            )
+        return (
+            StatusClassification.REJECTED,
+            f"Low Confidence / Failure ({passes}/{total_judges})",
+            RoutingAction.FLAG_FOR_RESUBMISSION,
+            None,
+        )
+
+    @staticmethod
+    def _index_valid_reports(
+        judge_reports: List[JudgeReport],
+    ) -> List[Tuple[str, Dict[str, List[JudgeEvaluation]]]]:
+        indexed: List[Tuple[str, Dict[str, List[JudgeEvaluation]]]] = []
+        for report in judge_reports:
+            if report.error is not None or not report.evaluations:
+                continue
+            by_field: Dict[str, List[JudgeEvaluation]] = {}
+            for ev in report.evaluations:
+                by_field.setdefault(ev.field_name, []).append(ev)
+            indexed.append((report.judge_id, by_field))
+        return indexed
+
+    def _evaluate_field_indexed(
         self,
         field_name: str,
         candidate_value: Any,
-        judge_reports: List[JudgeReport],
+        indexed_reports: List[Tuple[str, Dict[str, List[JudgeEvaluation]]]],
     ) -> FieldConsensus:
-        """Computes consensus metrics for a single field across all available judge reports."""
-        valid_reports = [r for r in judge_reports if r.error is None and r.evaluations]
-        total_judges = len(valid_reports)
+        total_judges = len(indexed_reports)
 
         if total_judges == 0:
             return FieldConsensus(
@@ -152,7 +220,7 @@ class ConsensusEngine:
                 routing_action=RoutingAction.FLAG_FOR_RESUBMISSION,
                 accepted_value=None,
                 dissent_reasons=["All judge evaluations failed or timed out"],
-                failure_modes_detected=["UNREADABLE_SOURCE"],
+                failure_modes_detected=[FailureMode.UNREADABLE_SOURCE.value],
                 proposed_corrections=[],
             )
 
@@ -161,83 +229,47 @@ class ConsensusEngine:
         failure_modes: List[str] = []
         proposed_corrections: List[Any] = []
 
-        for report in valid_reports:
+        for judge_id, evals_by_field in indexed_reports:
             # Fail closed across duplicate field evaluations in a single judge report
-            matching_evals = [
-                ev for ev in report.evaluations if ev.field_name == field_name
-            ]
-
+            matching_evals = evals_by_field.get(field_name)
             if not matching_evals:
-                dissent_reasons.append(
-                    f"[{report.judge_id}] Field omitted from judge output"
-                )
-                failure_modes.append("MISSING_VALUE")
+                dissent_reasons.append(f"[{judge_id}] Field omitted from judge output")
+                failure_modes.append(FailureMode.MISSING_VALUE.value)
                 continue
 
-            failing_evals = []
+            failing_evals: List[JudgeEvaluation] = []
             for field_eval in matching_evals:
-                eval_pass = field_eval.verdict == CheckResult.PASS
-                if not eval_pass and field_eval.proposed_correction is not None:
-                    if is_value_equivalent(candidate_value, field_eval.proposed_correction):
-                        logger.info(
-                            "Stage 3 Consensus: Reconciled phantom dissent for field '%s' from %s (proposed '%s' == candidate '%s')",
-                            field_name,
-                            report.judge_id,
-                            field_eval.proposed_correction,
-                            candidate_value,
-                        )
-                        eval_pass = True
-                if not eval_pass:
-                    failing_evals.append(field_eval)
+                if field_eval.verdict == CheckResult.PASS:
+                    continue
+                if field_eval.proposed_correction is not None and is_value_equivalent(
+                    candidate_value, field_eval.proposed_correction
+                ):
+                    logger.info(
+                        "Stage 3 Consensus: Reconciled phantom dissent for field '%s' from %s (proposed '%s' == candidate '%s')",
+                        field_name,
+                        judge_id,
+                        field_eval.proposed_correction,
+                        candidate_value,
+                    )
+                    continue
+                failing_evals.append(field_eval)
 
             if not failing_evals:
                 passes += 1
-            else:
-                for field_eval in failing_evals:
-                    if field_eval.failure_mode and field_eval.failure_mode != "NONE":
-                        failure_modes.append(field_eval.failure_mode)
-                    if field_eval.justification:
-                        dissent_reasons.append(
-                            f"[{report.judge_id}] {field_eval.justification}"
-                        )
-                    if field_eval.proposed_correction is not None:
-                        proposed_corrections.append(field_eval.proposed_correction)
+                continue
+
+            for field_eval in failing_evals:
+                if field_eval.failure_mode and field_eval.failure_mode != FailureMode.NONE.value:
+                    failure_modes.append(field_eval.failure_mode)
+                if field_eval.justification:
+                    dissent_reasons.append(f"[{judge_id}] {field_eval.justification}")
+                if field_eval.proposed_correction is not None:
+                    proposed_corrections.append(field_eval.proposed_correction)
 
         ratio = passes / total_judges
-
-        # Unified ratio-based classification honoring configured min_pass_ratio for all panel sizes
-        if passes == total_judges:
-            status = StatusClassification.UNANIMOUS_PASS
-            confidence = (
-                "Very High Confidence (>=98%)"
-                if total_judges >= 5
-                else f"Unanimous Pass ({passes}/{total_judges})"
-            )
-            routing = RoutingAction.AUTO_ACCEPT
-            accepted_val = candidate_value
-        elif ratio >= self.min_pass_ratio:
-            status = StatusClassification.MAJORITY_PASS
-            confidence = (
-                "High Confidence (90-95%)"
-                if total_judges >= 5
-                else f"Majority Pass ({passes}/{total_judges})"
-            )
-            routing = RoutingAction.AUTO_ACCEPT_WITH_WARNING
-            accepted_val = candidate_value
-        elif ratio >= self.contested_min_ratio:
-            status = StatusClassification.CONTESTED
-            confidence = (
-                "Split Verdict (approx 60%)"
-                if total_judges == 5 and passes == 3
-                else f"Split Verdict ({passes}/{total_judges})"
-            )
-            routing = RoutingAction.ROUTE_TO_HITL
-            accepted_val = None
-        else:
-            status = StatusClassification.REJECTED
-            confidence = f"Low Confidence / Failure ({passes}/{total_judges})"
-            routing = RoutingAction.FLAG_FOR_RESUBMISSION
-            accepted_val = None
+        status, confidence, routing, accepted_val = self._classify_consensus(
+            passes, total_judges, ratio, candidate_value
+        )
 
         return FieldConsensus(
             field_name=field_name,
@@ -254,12 +286,25 @@ class ConsensusEngine:
             proposed_corrections=proposed_corrections,
         )
 
+    def evaluate_field(
+        self,
+        field_name: str,
+        candidate_value: Any,
+        judge_reports: List[JudgeReport],
+    ) -> FieldConsensus:
+        """Computes consensus metrics for a single field across all available judge reports."""
+        return self._evaluate_field_indexed(
+            field_name=field_name,
+            candidate_value=candidate_value,
+            indexed_reports=self._index_valid_reports(judge_reports),
+        )
+
     def aggregate(
         self,
         rubric: RubricSpec,
         candidate_extraction: Dict[str, Any],
         judge_reports: List[JudgeReport],
-        extractor_model: str = "gemini-3.8-flash",
+        extractor_model: str = DEFAULT_MODEL,
         judge_model: Optional[str] = None,
         thinking_budget: Optional[int] = None,
     ) -> PipelineReport:
@@ -268,13 +313,17 @@ class ConsensusEngine:
             judge_model = judge_reports[0].model_name
         if thinking_budget is None and judge_reports:
             thinking_budget = judge_reports[0].thinking_budget
-        resolved_judge_model = judge_model or "gemini-3.8-flash"
-        resolved_thinking_budget = thinking_budget if thinking_budget is not None else 2048
+        resolved_judge_model = judge_model or DEFAULT_MODEL
+        resolved_thinking_budget = (
+            thinking_budget if thinking_budget is not None else DEFAULT_THINKING_BUDGET
+        )
         target_fields = [c.field_name for c in rubric.extraction_criteria]
         # Include any extra keys present in candidate extraction
         all_field_names = list(
             dict.fromkeys(target_fields + list(candidate_extraction.keys()))
         )
+
+        indexed_reports = self._index_valid_reports(judge_reports)
 
         field_consensus_list: List[FieldConsensus] = []
         accepted_payload: Dict[str, Any] = {}
@@ -284,10 +333,10 @@ class ConsensusEngine:
 
         for field_name in all_field_names:
             candidate_val = candidate_extraction.get(field_name)
-            fc = self.evaluate_field(
+            fc = self._evaluate_field_indexed(
                 field_name=field_name,
                 candidate_value=candidate_val,
-                judge_reports=judge_reports,
+                indexed_reports=indexed_reports,
             )
             field_consensus_list.append(fc)
 
@@ -318,7 +367,6 @@ class ConsensusEngine:
                     )
                 )
 
-            # Field audit log
             audit_trail.append({
                 "field_name": field_name,
                 "candidate_value": candidate_val,
@@ -339,9 +387,7 @@ class ConsensusEngine:
             1 for fc in field_consensus_list if fc.status == StatusClassification.REJECTED
         )
 
-        valid_judges_count = sum(
-            1 for r in judge_reports if r.error is None and r.evaluations
-        )
+        valid_judges_count = len(indexed_reports)
 
         judge_reports_data = [
             {
@@ -353,9 +399,9 @@ class ConsensusEngine:
                 "evaluations": [
                     {
                         "field_name": ev.field_name,
-                        "syntactic_check": ev.syntactic_check.value if hasattr(ev.syntactic_check, "value") else str(ev.syntactic_check),
-                        "grounding_check": ev.grounding_check.value if hasattr(ev.grounding_check, "value") else str(ev.grounding_check),
-                        "verdict": ev.verdict.value if hasattr(ev.verdict, "value") else str(ev.verdict),
+                        "syntactic_check": _enum_value(ev.syntactic_check),
+                        "grounding_check": _enum_value(ev.grounding_check),
+                        "verdict": _enum_value(ev.verdict),
                         "failure_mode": ev.failure_mode,
                         "justification": ev.justification,
                         "proposed_correction": ev.proposed_correction,

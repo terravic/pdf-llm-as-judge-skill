@@ -6,18 +6,21 @@ import asyncio
 import base64
 import json
 import logging
-import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from pdf_consensus_evaluator.comb_filter import (
-    IMAGE_EXTENSIONS,
     auto_detect_comb_rois,
+    is_image_file,
+    load_image,
     prepare_crop_payload,
 )
 from pdf_consensus_evaluator.gemini_client import GeminiClient
 from pdf_consensus_evaluator.models import (
     CheckResult,
+    DEFAULT_MODEL,
+    DEFAULT_THINKING_BUDGET,
+    FailureMode,
     JudgeEvaluation,
     JudgeReport,
     RubricSpec,
@@ -29,8 +32,8 @@ logger = logging.getLogger("pdf_consensus_evaluator.stage2")
 class Stage2JudgePanel:
     """Orchestrates parallel LLM judges with reasoning/thinking enabled."""
 
-    DEFAULT_MODEL = "gemini-3.8-flash"
-    DEFAULT_THINKING_BUDGET = 2048
+    DEFAULT_MODEL = DEFAULT_MODEL
+    DEFAULT_THINKING_BUDGET = DEFAULT_THINKING_BUDGET
     DEFAULT_NUM_JUDGES = 5
     DEFAULT_JUDGE_TIMEOUT = 90.0
 
@@ -52,8 +55,7 @@ class Stage2JudgePanel:
 
     @staticmethod
     def _is_image_file(path: str) -> bool:
-        ext = os.path.splitext(path)[1].lower()
-        return ext in IMAGE_EXTENSIONS
+        return is_image_file(path)
 
     def build_cropped_comb_judge_prompt(
         self,
@@ -133,27 +135,14 @@ class Stage2JudgePanel:
             f"Output must be a valid JSON object containing an 'evaluations' list of objects conforming to the schema."
         )
 
-        criteria_dump = []
-        for c in rubric.extraction_criteria:
-            crit = {
+        criteria_dump = [
+            {
                 "field_name": c.field_name,
-                "syntactic_rules": {
-                    "required": c.syntactic_rules.required,
-                    "type": c.syntactic_rules.type,
-                    "min_tokens": c.syntactic_rules.min_tokens,
-                    "format_regex": c.syntactic_rules.format_regex,
-                    "masking_allowed": c.syntactic_rules.masking_allowed,
-                    "expected_subfields": c.syntactic_rules.expected_subfields,
-                    "enum_values": c.syntactic_rules.enum_values,
-                    "value_range": c.syntactic_rules.value_range,
-                },
-                "semantic_grounding_rules": {
-                    "source_section": c.semantic_grounding_rules.source_section,
-                    "verification_criteria": c.semantic_grounding_rules.verification_criteria,
-                    "failure_modes": c.semantic_grounding_rules.failure_modes,
-                },
+                "syntactic_rules": c.syntactic_rules.to_prompt_dict(),
+                "semantic_grounding_rules": c.semantic_grounding_rules.to_dict(),
             }
-            criteria_dump.append(crit)
+            for c in rubric.extraction_criteria
+        ]
 
         prompt = (
             f"JUDGE ID: {judge_id}\n\n"
@@ -167,6 +156,154 @@ class Stage2JudgePanel:
 
         return system_instruction, prompt
 
+    async def _precompute_comb_crops_async(
+        self,
+        target_path: str,
+        rubric: RubricSpec,
+        candidate_extraction: Dict[str, Any],
+    ) -> Dict[str, str]:
+        """Decodes image and computes filtered PNG base64 crops once for all comb fields."""
+        if not self._is_image_file(target_path):
+            return {}
+        comb_fields = [c for c in rubric.extraction_criteria if c.is_comb_field]
+        if not comb_fields:
+            return {}
+
+        try:
+            full_img = await asyncio.to_thread(load_image, target_path)
+        except Exception as exc:
+            logger.warning("Judge Panel: failed to load image for comb crop audit: %s", exc)
+            return {}
+
+        auto_rois: Optional[List[Tuple[float, float, float, float]]] = None
+        auto_roi_idx = 0
+        crops: Dict[str, str] = {}
+
+        for cf in comb_fields:
+            bbox = cf.resolved_bounding_box
+            if not bbox:
+                if auto_rois is None:
+                    try:
+                        auto_rois = await asyncio.to_thread(auto_detect_comb_rois, full_img)
+                    except Exception:
+                        auto_rois = []
+                if auto_roi_idx < len(auto_rois):
+                    bbox = auto_rois[auto_roi_idx]
+                    auto_roi_idx += 1
+                else:
+                    logger.warning(
+                        "Judge Panel: skipping comb crop audit for '%s' "
+                        "(no unique auto-detected comb ROI available; detected=%d).",
+                        cf.field_name,
+                        len(auto_rois),
+                    )
+                    continue
+
+            if candidate_extraction.get(cf.field_name) is None:
+                continue
+
+            try:
+                crop_bytes = await asyncio.to_thread(prepare_crop_payload, full_img, bbox)
+                crops[cf.field_name] = base64.b64encode(crop_bytes).decode("utf-8")
+            except Exception as exc:
+                logger.warning("Comb crop preparation failed for '%s': %s", cf.field_name, exc)
+
+        return crops
+
+    @staticmethod
+    def _apply_comb_audit_result(
+        evaluations: List[JudgeEvaluation],
+        field_name: str,
+        cand_val: Any,
+        audit_raw: Dict[str, Any],
+    ) -> None:
+        audit_verdict = str(audit_raw.get("audit_verdict", "")).strip().upper()
+        final_text = audit_raw.get("final_verified_text")
+        forensic_notes = audit_raw.get("forensic_notes", "")
+
+        matching_eval = next((e for e in evaluations if e.field_name == field_name), None)
+        if matching_eval is None:
+            matching_eval = JudgeEvaluation(
+                field_name=field_name,
+                syntactic_check=CheckResult.PASS,
+                grounding_check=CheckResult.PASS,
+                verdict=CheckResult.PASS,
+                failure_mode=FailureMode.NONE.value,
+                justification="",
+                proposed_correction=None,
+            )
+            evaluations.append(matching_eval)
+
+        if audit_verdict == "OVERTURNED":
+            matching_eval.grounding_check = CheckResult.FAIL
+            matching_eval.verdict = CheckResult.FAIL
+            matching_eval.failure_mode = FailureMode.TEMPLATE_INK_CONFLATION.value
+            matching_eval.justification = (
+                forensic_notes
+                or f"Forensic comb audit overturned candidate '{cand_val}': conflated comb lines/tick marks with pen strokes."
+            )
+            matching_eval.proposed_correction = final_text
+            return
+
+        if audit_verdict == "CONFIRMED":
+            if matching_eval.failure_mode == FailureMode.TEMPLATE_INK_CONFLATION.value:
+                matching_eval.grounding_check = CheckResult.PASS
+                matching_eval.verdict = (
+                    CheckResult.PASS
+                    if matching_eval.syntactic_check == CheckResult.PASS
+                    else CheckResult.FAIL
+                )
+                matching_eval.failure_mode = FailureMode.NONE.value
+                matching_eval.proposed_correction = None
+            if forensic_notes and not matching_eval.justification:
+                matching_eval.justification = forensic_notes
+
+    async def _audit_comb_fields_async(
+        self,
+        judge_id: str,
+        temperature: float,
+        evaluations: List[JudgeEvaluation],
+        candidate_extraction: Dict[str, Any],
+        comb_crops: Dict[str, str],
+    ) -> None:
+        for field_name, crop_b64 in comb_crops.items():
+            cand_val = candidate_extraction.get(field_name)
+            if cand_val is None:
+                continue
+            try:
+                crop_sys, crop_prompt = self.build_cropped_comb_judge_prompt(
+                    field_name=field_name,
+                    candidate_text=str(cand_val),
+                    judge_id=judge_id,
+                )
+                logger.info(
+                    "Judge Panel: %s running comb crop audit on field '%s' (candidate='%s')",
+                    judge_id,
+                    field_name,
+                    cand_val,
+                )
+                audit_raw = await asyncio.wait_for(
+                    self.client.generate_content_async(
+                        model=self.model,
+                        system_instruction=crop_sys,
+                        prompt=crop_prompt,
+                        document_b64=crop_b64,
+                        mime_type="image/png",
+                        thinking_budget=self.thinking_budget,
+                        temperature=temperature,
+                        response_json=True,
+                    ),
+                    timeout=self.judge_timeout,
+                )
+                self._apply_comb_audit_result(evaluations, field_name, cand_val, audit_raw)
+            except Exception as exc:
+                logger.warning(
+                    "Comb crop audit failed for judge %s on '%s': %s",
+                    judge_id,
+                    field_name,
+                    exc,
+                )
+
     async def evaluate_single_judge(
         self,
         judge_idx: int,
@@ -174,6 +311,9 @@ class Stage2JudgePanel:
         rubric: Optional[RubricSpec] = None,
         candidate_extraction: Optional[Dict[str, Any]] = None,
         pdf_path: Optional[str] = None,
+        document_b64: Optional[str] = None,
+        mime_type: Optional[str] = None,
+        precomputed_comb_crops: Optional[Dict[str, str]] = None,
     ) -> JudgeReport:
         """Executes a single judge evaluation with thinking tokens and timeouts."""
         target_path = document_path or pdf_path
@@ -183,7 +323,7 @@ class Stage2JudgePanel:
             raise ValueError("rubric and candidate_extraction must be provided")
 
         judge_id = f"judge_{judge_idx + 1}"
-        start_time = time.time()
+        start_time = time.monotonic()
 
         # Slight temperature variation for sample diversity across judges
         temperature = max(0.2, min(0.9, self.base_temperature + (judge_idx - 2) * 0.05))
@@ -194,16 +334,22 @@ class Stage2JudgePanel:
             judge_id=judge_id,
         )
 
+        doc_kwargs: Dict[str, Any] = (
+            {"document_b64": document_b64, "mime_type": mime_type}
+            if document_b64 is not None
+            else {"document_path": target_path}
+        )
+
         try:
             raw_response = await asyncio.wait_for(
                 self.client.generate_content_async(
                     model=self.model,
                     system_instruction=system_instruction,
                     prompt=prompt,
-                    document_path=target_path,
                     thinking_budget=self.thinking_budget,
                     temperature=temperature,
                     response_json=True,
+                    **doc_kwargs,
                 ),
                 timeout=self.judge_timeout,
             )
@@ -214,107 +360,25 @@ class Stage2JudgePanel:
                     f"Expected list for 'evaluations' in judge response, got {type(eval_list_raw).__name__}"
                 )
 
-            evaluations = [
-                JudgeEvaluation.from_dict(item) for item in eval_list_raw
-            ]
+            evaluations = [JudgeEvaluation.from_dict(item) for item in eval_list_raw]
 
-            # Targeted ROI Intercept: Audit segmented_comb_box fields on image inputs
-            if self._is_image_file(target_path):
-                comb_fields = [
-                    c for c in rubric.extraction_criteria
-                    if (c.field_type == "segmented_comb_box" or getattr(c.syntactic_rules, "field_type", None) == "segmented_comb_box")
-                ]
-                auto_rois: Optional[List[Tuple[float, float, float, float]]] = None
-                auto_roi_idx = 0
-                for cf in comb_fields:
-                    bbox = cf.bounding_box or getattr(cf.syntactic_rules, "bounding_box", None)
-                    if not bbox:
-                        if auto_rois is None:
-                            try:
-                                auto_rois = await asyncio.to_thread(auto_detect_comb_rois, target_path)
-                            except Exception:
-                                auto_rois = []
-                        if auto_roi_idx < len(auto_rois):
-                            bbox = auto_rois[auto_roi_idx]
-                            auto_roi_idx += 1
-                        else:
-                            logger.warning(
-                                "Judge Panel: %s skipping comb crop audit for '%s' "
-                                "(no unique auto-detected comb ROI available; detected=%d).",
-                                judge_id,
-                                cf.field_name,
-                                len(auto_rois),
-                            )
+            comb_crops = (
+                precomputed_comb_crops
+                if precomputed_comb_crops is not None
+                else await self._precompute_comb_crops_async(
+                    target_path, rubric, candidate_extraction
+                )
+            )
+            if comb_crops:
+                await self._audit_comb_fields_async(
+                    judge_id=judge_id,
+                    temperature=temperature,
+                    evaluations=evaluations,
+                    candidate_extraction=candidate_extraction,
+                    comb_crops=comb_crops,
+                )
 
-                    cand_val = candidate_extraction.get(cf.field_name)
-                    if bbox and cand_val is not None:
-                        try:
-                            crop_bytes = await asyncio.to_thread(prepare_crop_payload, target_path, bbox)
-                            crop_b64 = base64.b64encode(crop_bytes).decode("utf-8")
-                            crop_sys, crop_prompt = self.build_cropped_comb_judge_prompt(
-                                field_name=cf.field_name,
-                                candidate_text=str(cand_val),
-                                judge_id=judge_id,
-                            )
-                            logger.info(
-                                "Judge Panel: %s running comb crop audit on field '%s' (candidate='%s')",
-                                judge_id,
-                                cf.field_name,
-                                cand_val,
-                            )
-                            audit_raw = await asyncio.wait_for(
-                                self.client.generate_content_async(
-                                    model=self.model,
-                                    system_instruction=crop_sys,
-                                    prompt=crop_prompt,
-                                    document_b64=crop_b64,
-                                    mime_type="image/png",
-                                    thinking_budget=self.thinking_budget,
-                                    temperature=temperature,
-                                    response_json=True,
-                                ),
-                                timeout=self.judge_timeout,
-                            )
-                            audit_verdict = str(audit_raw.get("audit_verdict", "")).strip().upper()
-                            final_text = audit_raw.get("final_verified_text")
-                            forensic_notes = audit_raw.get("forensic_notes", "")
-
-                            matching_eval = next((e for e in evaluations if e.field_name == cf.field_name), None)
-                            if matching_eval is None:
-                                matching_eval = JudgeEvaluation(
-                                    field_name=cf.field_name,
-                                    syntactic_check=CheckResult.PASS,
-                                    grounding_check=CheckResult.PASS,
-                                    verdict=CheckResult.PASS,
-                                    failure_mode="NONE",
-                                    justification="",
-                                    proposed_correction=None,
-                                )
-                                evaluations.append(matching_eval)
-
-                            if audit_verdict == "OVERTURNED":
-                                matching_eval.grounding_check = CheckResult.FAIL
-                                matching_eval.verdict = CheckResult.FAIL
-                                matching_eval.failure_mode = "TEMPLATE_INK_CONFLATION"
-                                matching_eval.justification = (
-                                    forensic_notes
-                                    or f"Forensic comb audit overturned candidate '{cand_val}': conflated comb lines/tick marks with pen strokes."
-                                )
-                                matching_eval.proposed_correction = final_text
-                            elif audit_verdict == "CONFIRMED":
-                                if matching_eval.failure_mode == "TEMPLATE_INK_CONFLATION":
-                                    matching_eval.grounding_check = CheckResult.PASS
-                                    matching_eval.verdict = (
-                                        CheckResult.PASS if matching_eval.syntactic_check == CheckResult.PASS else CheckResult.FAIL
-                                    )
-                                    matching_eval.failure_mode = "NONE"
-                                    matching_eval.proposed_correction = None
-                                if forensic_notes and not matching_eval.justification:
-                                    matching_eval.justification = forensic_notes
-                        except Exception as e:
-                            logger.warning("Comb crop audit failed for judge %s on '%s': %s", judge_id, cf.field_name, e)
-
-            exec_time = time.time() - start_time
+            exec_time = time.monotonic() - start_time
 
             logger.info(
                 "Judge Panel: %s completed in %.2fs (%d fields evaluated)",
@@ -333,22 +397,13 @@ class Stage2JudgePanel:
                 error=None,
             )
 
-        except asyncio.TimeoutError:
-            exec_time = time.time() - start_time
-            error_msg = f"Judge {judge_id} timed out after {self.judge_timeout}s"
-            logger.error(error_msg)
-            return JudgeReport(
-                judge_id=judge_id,
-                model_name=self.model,
-                thinking_budget=self.thinking_budget,
-                evaluations=[],
-                execution_time_seconds=exec_time,
-                error=error_msg,
-            )
-
         except Exception as exc:
-            exec_time = time.time() - start_time
-            error_msg = f"Judge {judge_id} encountered exception: {exc}"
+            exec_time = time.monotonic() - start_time
+            error_msg = (
+                f"Judge {judge_id} timed out after {self.judge_timeout}s"
+                if isinstance(exc, asyncio.TimeoutError)
+                else f"Judge {judge_id} encountered exception: {exc}"
+            )
             logger.error(error_msg)
             return JudgeReport(
                 judge_id=judge_id,
@@ -365,13 +420,24 @@ class Stage2JudgePanel:
         rubric: Optional[RubricSpec] = None,
         candidate_extraction: Optional[Dict[str, Any]] = None,
         pdf_path: Optional[str] = None,
+        document_b64: Optional[str] = None,
+        mime_type: Optional[str] = None,
     ) -> List[JudgeReport]:
-        """Runs all 5 judge instances concurrently using asyncio.gather."""
+        """Runs all configured judge instances concurrently using asyncio.gather."""
         target_path = document_path or pdf_path
         if not target_path:
             raise ValueError("document_path or pdf_path must be provided")
         if rubric is None or candidate_extraction is None:
             raise ValueError("rubric and candidate_extraction must be provided")
+
+        if document_b64 is None and isinstance(self.client, GeminiClient):
+            document_b64, mime_type = await asyncio.to_thread(
+                self.client.encode_document, target_path
+            )
+
+        precomputed_crops = await self._precompute_comb_crops_async(
+            target_path, rubric, candidate_extraction
+        )
 
         logger.info(
             "Judge Panel: Launching %d parallel judges (model=%s, thinking_budget=%d)...",
@@ -386,6 +452,9 @@ class Stage2JudgePanel:
                 document_path=target_path,
                 rubric=rubric,
                 candidate_extraction=candidate_extraction,
+                document_b64=document_b64,
+                mime_type=mime_type,
+                precomputed_comb_crops=precomputed_crops,
             )
             for i in range(self.num_judges)
         ]

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from pdf_consensus_evaluator.gemini_client import GeminiClient
-from pdf_consensus_evaluator.models import PipelineReport, RubricSpec
+from pdf_consensus_evaluator.models import (
+    DEFAULT_MODEL,
+    DEFAULT_THINKING_BUDGET,
+    PipelineReport,
+    RubricSpec,
+)
 from pdf_consensus_evaluator.stage1_extractor import Stage1Extractor
 from pdf_consensus_evaluator.stage2_judge_panel import Stage2JudgePanel
 from pdf_consensus_evaluator.stage3_consensus import ConsensusEngine
@@ -23,9 +27,9 @@ class ExtractionConsensusPipeline:
     def __init__(
         self,
         api_key: Optional[str] = None,
-        extractor_model: str = "gemini-3.8-flash",
-        judge_model: str = "gemini-3.8-flash",
-        thinking_budget: int = 2048,
+        extractor_model: str = DEFAULT_MODEL,
+        judge_model: str = DEFAULT_MODEL,
+        thinking_budget: int = DEFAULT_THINKING_BUDGET,
         num_judges: int = 5,
         judge_timeout: float = 90.0,
         min_pass_ratio: float = 0.8,
@@ -64,26 +68,31 @@ class ExtractionConsensusPipeline:
                 f"candidate_extraction must be a JSON object (dict), got {type(candidate_extraction).__name__}"
             )
 
-        # Primary Multimodal Extraction
+        doc_b64, mime_type = await asyncio.to_thread(
+            self.client.encode_document, target_path
+        )
+
         if candidate_extraction is None:
             logger.info("Executing Primary Multimodal Extraction on %s...", target_path)
             candidate = await self.stage1.extract_async(
                 document_path=target_path,
                 rubric=rubric,
+                document_b64=doc_b64,
+                mime_type=mime_type,
             )
         else:
             logger.info("Using provided candidate extraction payload.")
             candidate = candidate_extraction
 
-        # Parallel Judge Panel (5x Concurrent Thinking LLM Judges)
-        logger.info("Executing Parallel 5x Thinking Judge Panel...")
+        logger.info("Executing Parallel %dx Thinking Judge Panel...", self.stage2.num_judges)
         judge_reports = await self.stage2.evaluate_panel_async(
             document_path=target_path,
             rubric=rubric,
             candidate_extraction=candidate,
+            document_b64=doc_b64,
+            mime_type=mime_type,
         )
 
-        # Consensus Aggregation and Routing
         logger.info("Executing Deterministic Consensus Aggregation & Routing...")
         report = self.stage3.aggregate(
             rubric=rubric,
