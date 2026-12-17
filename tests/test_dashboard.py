@@ -222,3 +222,38 @@ def test_dashboard_js_guards_zero_quorum_state_replacement_url_origin_and_shell_
     # 5. Missing judge reports render N/A instead of fabricated PASS
     assert "NO_REPORT" in html_out
     assert "j <= Number(c.agreement_count" not in html_out
+
+
+def test_dashboard_escapes_thinking_budget_and_shipped_html_has_security_guards():
+    from pathlib import Path
+
+    xss_budget = '"><script>alert(1)</script>'
+    html_out = _build_html_template(
+        report={
+            "document_type": "BudgetTest",
+            "thinking_budget": xss_budget,
+            "consensus_breakdown": {},
+            "judge_reports": [],
+        },
+        doc_b64="",
+        mime_type="application/pdf",
+        doc_filename="test.pdf",
+        doc_path_hint="test.pdf",
+        rubric={},
+        system_theme="light",
+        available_models=["gemini-3.8-flash"],
+    )
+    assert xss_budget not in html_out
+    assert "&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+
+    shipped = (Path(__file__).resolve().parent.parent / "dashboard.html").read_text(
+        encoding="utf-8"
+    )
+    assert "resolveSafeSameOriginUrl" in shipped
+    assert "SAFE_IMAGE_MIMES" in shipped
+    assert "shellQuote" in shipped
+    assert "bbox.map(escHtml).join" in shipped
+    assert "fetch(reportUrl)" not in shipped
+    assert "new EventSource(sseUrl)" not in shipped
+    assert 'bbox.join(", ")' not in shipped
+    assert "j <= Number(c.agreement_count" not in shipped

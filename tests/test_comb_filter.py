@@ -621,3 +621,51 @@ def test_stage2_multi_comb_auto_rois_assigns_distinct_rois_and_tracks_exec_time(
     # exec_time must include the two 0.05s comb audit awaits
     assert report.execution_time_seconds >= 0.09
 
+
+def test_comb_audit_fails_closed_when_primary_judge_omits_field():
+    """Comb audit must not fabricate PASS for a comb field omitted from primary evaluation."""
+    evals_unknown = []
+    Stage2JudgePanel._apply_comb_audit_result(
+        evaluations=evals_unknown,
+        field_name="registration_id",
+        cand_val="0397H4",
+        audit_raw={"audit_verdict": "UNEXPECTED"},
+    )
+    assert evals_unknown == []
+
+    evals_empty = []
+    Stage2JudgePanel._apply_comb_audit_result(
+        evaluations=evals_empty,
+        field_name="registration_id",
+        cand_val="0397H4",
+        audit_raw={},
+    )
+    assert evals_empty == []
+
+    evals_confirmed = []
+    Stage2JudgePanel._apply_comb_audit_result(
+        evaluations=evals_confirmed,
+        field_name="registration_id",
+        cand_val="0397H4",
+        audit_raw={"audit_verdict": "CONFIRMED", "forensic_notes": "Ink matches."},
+    )
+    assert evals_confirmed == []
+
+    evals_overturned = []
+    Stage2JudgePanel._apply_comb_audit_result(
+        evaluations=evals_overturned,
+        field_name="registration_id",
+        cand_val="0397H4",
+        audit_raw={
+            "audit_verdict": "OVERTURNED",
+            "final_verified_text": "0397HC",
+            "forensic_notes": "Slot 6 is C touching tick.",
+        },
+    )
+    assert len(evals_overturned) == 1
+    assert evals_overturned[0].verdict == CheckResult.FAIL
+    assert evals_overturned[0].syntactic_check == CheckResult.FAIL
+    assert evals_overturned[0].grounding_check == CheckResult.FAIL
+    assert evals_overturned[0].failure_mode == "TEMPLATE_INK_CONFLATION"
+    assert evals_overturned[0].proposed_correction == "0397HC"
+

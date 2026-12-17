@@ -712,7 +712,7 @@ def _build_html_template(
         "__EXTRACTOR_MODEL__": extractor_model,
         "__JUDGE_QUORUM__": f"{successful_judges}/{requested_judges}x {judge_model}",
         "__JUDGE_MODEL__": judge_model,
-        "__THINKING_BUDGET__": str(thinking_budget),
+        "__THINKING_BUDGET__": html.escape(str(thinking_budget)),
         "__REQUESTED_JUDGES__": str(requested_judges),
         "__TIMESTAMP__": timestamp,
         "__TOTAL_FIELDS__": str(total_fields),

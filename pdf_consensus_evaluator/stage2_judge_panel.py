@@ -222,19 +222,19 @@ class Stage2JudgePanel:
         forensic_notes = audit_raw.get("forensic_notes", "")
 
         matching_eval = next((e for e in evaluations if e.field_name == field_name), None)
-        if matching_eval is None:
-            matching_eval = JudgeEvaluation(
-                field_name=field_name,
-                syntactic_check=CheckResult.PASS,
-                grounding_check=CheckResult.PASS,
-                verdict=CheckResult.PASS,
-                failure_mode=FailureMode.NONE.value,
-                justification="",
-                proposed_correction=None,
-            )
-            evaluations.append(matching_eval)
 
         if audit_verdict == "OVERTURNED":
+            if matching_eval is None:
+                matching_eval = JudgeEvaluation(
+                    field_name=field_name,
+                    syntactic_check=CheckResult.FAIL,
+                    grounding_check=CheckResult.FAIL,
+                    verdict=CheckResult.FAIL,
+                    failure_mode=FailureMode.TEMPLATE_INK_CONFLATION.value,
+                    justification="",
+                    proposed_correction=None,
+                )
+                evaluations.append(matching_eval)
             matching_eval.grounding_check = CheckResult.FAIL
             matching_eval.verdict = CheckResult.FAIL
             matching_eval.failure_mode = FailureMode.TEMPLATE_INK_CONFLATION.value
@@ -245,7 +245,7 @@ class Stage2JudgePanel:
             matching_eval.proposed_correction = final_text
             return
 
-        if audit_verdict == "CONFIRMED":
+        if audit_verdict == "CONFIRMED" and matching_eval is not None:
             if matching_eval.failure_mode == FailureMode.TEMPLATE_INK_CONFLATION.value:
                 matching_eval.grounding_check = CheckResult.PASS
                 matching_eval.verdict = (
