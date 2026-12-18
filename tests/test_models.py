@@ -190,3 +190,30 @@ def test_exception_detail_uses_dissent_reasons():
     field_names = {f.name for f in fields(ExceptionDetail)}
     assert "dissent_reasons" in field_names
     assert "justifications" not in field_names
+
+
+def test_rubric_rejects_out_of_range_bbox_and_string_booleans():
+    with pytest.raises(ValueError, match="outside"):
+        FieldExtractionCriteria.from_dict({
+            "field_name": "comb_id",
+            "bounding_box": [1.2, 0.1, 1.5, 0.5],
+        })
+
+    with pytest.raises(ValueError, match="required"):
+        FieldExtractionCriteria.from_dict({
+            "field_name": "notes",
+            "syntactic_rules": {"required": "false"},
+        })
+
+    with pytest.raises(ValueError, match="masking_allowed"):
+        FieldExtractionCriteria.from_dict({
+            "field_name": "ssn",
+            "syntactic_rules": {"masking_allowed": "false"},
+        })
+
+    with pytest.raises(ValueError, match="min_tokens"):
+        FieldExtractionCriteria.from_dict({
+            "field_name": "name",
+            "syntactic_rules": {"min_tokens": True},
+        })
+

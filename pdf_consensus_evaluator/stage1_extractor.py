@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from pdf_consensus_evaluator.comb_filter import (
@@ -29,9 +30,16 @@ class Stage1Extractor:
         model: str = DEFAULT_MODEL,
         temperature: float = 0.1,
     ):
+        GeminiClient.validate_model_id(model)
+        if (
+            isinstance(temperature, bool)
+            or not isinstance(temperature, (int, float))
+            or not math.isfinite(temperature)
+        ):
+            raise ValueError(f"temperature must be a finite number, got {temperature!r}")
         self.client = client or GeminiClient()
         self.model = model
-        self.temperature = temperature
+        self.temperature = float(temperature)
 
     def build_system_instruction(self, rubric: RubricSpec) -> str:
         """Constructs strict multimodal extraction prompt and schema instructions."""
@@ -136,17 +144,24 @@ class Stage1Extractor:
 
     @staticmethod
     def _parse_comb_crop_text(crop_result: Dict[str, Any]) -> str:
-        ext_text = crop_result.get("extracted_text")
-        if ext_text:
-            return str(ext_text)
-        slots = crop_result.get("segmented_slots")
-        if not slots:
+        if not isinstance(crop_result, dict):
             return ""
-        return "".join(
-            str(s.get("detected_character", ""))
-            for s in slots
-            if s.get("detected_character")
-        )
+        ext_text = crop_result.get("extracted_text")
+        if ext_text is not None:
+            ext_str = str(ext_text)
+            if ext_str != "":
+                return ext_str
+        slots = crop_result.get("segmented_slots")
+        if not isinstance(slots, list):
+            return ""
+        chars: List[str] = []
+        for s in slots:
+            if not isinstance(s, dict):
+                continue
+            ch = s.get("detected_character")
+            if ch is not None and str(ch) != "":
+                chars.append(str(ch))
+        return "".join(chars)
 
     def extract(
         self,

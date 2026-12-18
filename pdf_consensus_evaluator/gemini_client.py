@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -48,10 +49,24 @@ class GeminiClient:
         max_retries: int = 3,
         backoff_factor: float = 2.0,
     ):
-        if max_retries < 1:
-            raise ValueError(f"max_retries must be >= 1, got {max_retries}")
-        if timeout <= 0:
-            raise ValueError(f"timeout must be > 0, got {timeout}")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 1:
+            raise ValueError(f"max_retries must be an int >= 1, got {max_retries!r}")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError(f"timeout must be a finite number > 0, got {timeout!r}")
+        if (
+            isinstance(backoff_factor, bool)
+            or not isinstance(backoff_factor, (int, float))
+            or not math.isfinite(backoff_factor)
+            or backoff_factor < 0
+        ):
+            raise ValueError(
+                f"backoff_factor must be a finite number >= 0, got {backoff_factor!r}"
+            )
 
         if api_key is not None:
             if not isinstance(api_key, str) or not api_key.strip():
@@ -106,6 +121,8 @@ class GeminiClient:
                 [gcloud_bin, *args],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
             output = result.stdout.strip()
@@ -202,18 +219,19 @@ class GeminiClient:
 
     def discover_models(self, timeout: float = 2.0) -> List[str]:
         """Lists generateContent-capable Gemini models using the client's auth precedence."""
-        # Match generateContent auth precedence: API key -> Vertex OAuth -> Direct OAuth
+        # Match generateContent auth precedence: API key -> Cloud OAuth -> Direct OAuth
         if self.api_key:
             return self._fetch_generativelanguage_models(
                 headers={"x-goog-api-key": self.api_key},
                 timeout=timeout,
             )
-        if (
-            self.project_id
-            and self.oauth_token
-            and _PROJECT_ID_RE.fullmatch(self.project_id)
-            and _LOCATION_RE.fullmatch(self.location)
-        ):
+        if self.project_id and self.oauth_token:
+            # Fail closed when project/location are invalid; never fall through to direct OAuth
+            if not (
+                _PROJECT_ID_RE.fullmatch(self.project_id)
+                and _LOCATION_RE.fullmatch(self.location)
+            ):
+                return []
             url = (
                 f"https://{self.location}-aiplatform.googleapis.com/v1beta1/"
                 f"publishers/google/models"
@@ -222,14 +240,24 @@ class GeminiClient:
                 "Authorization": f"Bearer {self.oauth_token}",
                 "x-goog-user-project": self.project_id,
             }
-            resp = requests.get(url, params={"pageSize": 100}, headers=headers, timeout=timeout)
-            if resp.status_code != 200:
+            resp = requests.get(
+                url, params={"pageSize": 100}, headers=headers, timeout=timeout
+            )
+            try:
+                if resp.status_code != 200:
+                    return []
+                payload = resp.json()
+            finally:
+                resp.close()
+            if not isinstance(payload, dict):
                 return []
-            payload = resp.json()
+            pub_models = payload.get("publisherModels")
+            if not isinstance(pub_models, list):
+                return []
             return [
                 str(item.get("name", ""))
-                for item in (payload.get("publisherModels") or [])
-                if "gemini" in str(item.get("name", "")).lower()
+                for item in pub_models
+                if isinstance(item, dict) and "gemini" in str(item.get("name", "")).lower()
             ]
         if self.oauth_token:
             return self._fetch_generativelanguage_models(
@@ -249,22 +277,42 @@ class GeminiClient:
             headers=headers,
             timeout=timeout,
         )
-        if resp.status_code != 200:
+        try:
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+        finally:
+            resp.close()
+        if not isinstance(payload, dict):
             return []
-        payload = resp.json()
+        models = payload.get("models")
+        if not isinstance(models, list):
+            return []
         discovered: List[str] = []
-        for item in payload.get("models") or []:
+        for item in models:
+            if not isinstance(item, dict):
+                continue
             name = str(item.get("name", ""))
             methods = item.get("supportedGenerationMethods") or []
+            if not isinstance(methods, list):
+                methods = []
             if ("generateContent" in methods or not methods) and "gemini" in name.lower():
                 discovered.append(name)
         return discovered
 
+    @staticmethod
+    def validate_model_id(model: str) -> str:
+        """Validates and normalizes a Gemini model identifier (strips optional 'models/' prefix)."""
+        if not isinstance(model, str):
+            raise ValueError(f"Invalid model identifier: {model!r}")
+        cleaned = model.strip().removeprefix("models/")
+        if not cleaned or not _MODEL_ID_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid model identifier: {model!r}")
+        return cleaned
+
     def _build_endpoint_and_headers(self, model: str) -> Tuple[str, Dict[str, str]]:
         """Constructs the appropriate API endpoint URL and authentication headers."""
-        cleaned_model = (model or "").strip().removeprefix("models/")
-        if not cleaned_model or not _MODEL_ID_RE.fullmatch(cleaned_model):
-            raise ValueError(f"Invalid model identifier: {model!r}")
+        cleaned_model = self.validate_model_id(model)
 
         headers = {"Content-Type": "application/json"}
 
@@ -340,11 +388,36 @@ class GeminiClient:
             raise ValueError(
                 f"Expected JSON object in Gemini API response, got {type(data).__name__}"
             )
-        candidates = data.get("candidates", [])
-        if not candidates:
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
             raise ValueError("No candidates returned from Gemini API response.")
-        content_parts = candidates[0].get("content", {}).get("parts", [])
-        text = "".join(p.get("text", "") for p in content_parts if isinstance(p, dict))
+        first_candidate = candidates[0]
+        if not isinstance(first_candidate, dict):
+            raise ValueError(
+                f"Expected candidate object in Gemini API response, got {type(first_candidate).__name__}"
+            )
+        content = first_candidate.get("content")
+        if not isinstance(content, dict):
+            raise ValueError("Missing content object in Gemini API response.")
+        content_parts = content.get("parts")
+        if not isinstance(content_parts, list):
+            raise ValueError("Missing content parts list in Gemini API response.")
+
+        non_thought_texts = [
+            p["text"]
+            for p in content_parts
+            if isinstance(p, dict)
+            and not p.get("thought")
+            and isinstance(p.get("text"), str)
+        ]
+        if non_thought_texts:
+            text = "".join(non_thought_texts)
+        else:
+            text = "".join(
+                p["text"]
+                for p in content_parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            )
         if not response_json:
             return {"text": text}
         return self._clean_and_parse_json(text)
@@ -386,18 +459,22 @@ class GeminiClient:
                     headers=headers,
                     timeout=self.timeout,
                 )
+                try:
+                    if response.status_code == 200:
+                        return self._extract_response_result(response.json(), response_json)
 
-                if response.status_code == 200:
-                    return self._extract_response_result(response.json(), response_json)
+                    body_snippet = str(getattr(response, "text", ""))[:300]
+                    status_code = response.status_code
+                finally:
+                    response.close()
 
-                body_snippet = str(getattr(response, "text", ""))[:300]
-                if response.status_code in (429, 500, 502, 503, 504):
+                if status_code in (429, 500, 502, 503, 504):
                     last_error = RuntimeError(
-                        f"HTTP {response.status_code}: {body_snippet}"
+                        f"HTTP {status_code}: {body_snippet}"
                     )
                     logger.warning(
                         "Gemini API returned status %d (attempt %d/%d). Retrying...",
-                        response.status_code,
+                        status_code,
                         attempt,
                         self.max_retries,
                     )
@@ -406,7 +483,7 @@ class GeminiClient:
                     continue
 
                 raise RuntimeError(
-                    f"Non-retryable Gemini API HTTP {response.status_code}: {body_snippet}"
+                    f"Non-retryable Gemini API HTTP {status_code}: {body_snippet}"
                 )
 
             except (requests.RequestException, ValueError) as err:
@@ -472,12 +549,18 @@ class GeminiClient:
 
         try:
             return json.loads(candidate)
-        except json.JSONDecodeError:
-            brace_idx = text.find("{")
-            if brace_idx == -1:
-                raise
-            parsed, _ = json.JSONDecoder().raw_decode(text, brace_idx)
-            return parsed
+        except json.JSONDecodeError as first_err:
+            decoder = json.JSONDecoder()
+            search_from = 0
+            while True:
+                brace_idx = text.find("{", search_from)
+                if brace_idx == -1:
+                    raise first_err
+                try:
+                    parsed, _ = decoder.raw_decode(text, brace_idx)
+                    return parsed
+                except json.JSONDecodeError:
+                    search_from = brace_idx + 1
 
     def _clean_and_parse_json(self, raw_text: str) -> Dict[str, Any]:
         """Strips optional markdown fences or preamble and parses a JSON object safely."""

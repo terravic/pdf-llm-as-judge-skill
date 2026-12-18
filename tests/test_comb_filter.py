@@ -11,8 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import os
-import tempfile
 from typing import Any, Dict, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -90,25 +88,20 @@ def test_suppress_comb_lines_grayscale_mode():
     assert filtered.shape[:2] == (50, 50)
 
 
-def test_prepare_crop_payload_returns_valid_png_bytes():
+def test_prepare_crop_payload_returns_valid_png_bytes(tmp_path):
     """Verifies that prepare_crop_payload crops, filters, and encodes to valid PNG bytes."""
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        tmp_path = tmp.name
-        img = Image.new("RGB", (200, 200), color=(255, 255, 255))
-        img.save(tmp_path, format="PNG")
-        
-    try:
-        png_bytes = prepare_crop_payload(tmp_path, (0.2, 0.2, 0.6, 0.6))
-        assert isinstance(png_bytes, bytes)
-        # PNG magic header
-        assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
-        
-        # Verify decoding
-        decoded = Image.open(io.BytesIO(png_bytes))
+    img_path = tmp_path / "crop_sample.png"
+    img = Image.new("RGB", (200, 200), color=(255, 255, 255))
+    img.save(img_path, format="PNG")
+
+    png_bytes = prepare_crop_payload(img_path, (0.2, 0.2, 0.6, 0.6))
+    assert isinstance(png_bytes, bytes)
+    # PNG magic header
+    assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # Verify decoding
+    with Image.open(io.BytesIO(png_bytes)) as decoded:
         assert decoded.format == "PNG"
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
 
 
 def test_models_support_field_type_and_bounding_box():
@@ -169,144 +162,134 @@ def test_stage2_comb_crop_judge_prompt_construction():
     assert "judge_1" in user_prompt
 
 
-def test_stage2_judge_comb_audit_overturns_conflation():
+def test_stage2_judge_comb_audit_overturns_conflation(tmp_path):
     """Verifies that Stage 2 evaluate_single_judge executes the comb crop audit and overturns candidate."""
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        tmp_path = tmp.name
-        img = Image.new("RGB", (200, 200), color=(255, 255, 255))
-        img.save(tmp_path, format="PNG")
-        
-    try:
-        rubric = RubricSpec(
-            rubric_version="1.0",
-            document_type="IntakeForm",
-            extraction_criteria=[
-                FieldExtractionCriteria(
-                    field_name="registration_id",
-                    field_type="segmented_comb_box",
-                    bounding_box=(0.1, 0.1, 0.3, 0.5),
-                    syntactic_rules=SyntacticRule(required=True, type="string"),
-                    semantic_grounding_rules=SemanticGroundingRule(
-                        source_section="HEADER",
-                        verification_criteria="Registration ID",
-                        failure_modes=["TEMPLATE_INK_CONFLATION"],
-                    ),
-                )
-            ],
-        )
-        
-        # Candidate value was misread as 0397H4 (C touching tick was read as 4)
-        candidate = {"registration_id": "0397H4"}
-        
-        # Mock GeminiClient
-        mock_client = MagicMock()
-        
-        # First call: main document evaluation returns PASS initially
-        main_eval_resp = {
-            "evaluations": [
-                {
-                    "field_name": "registration_id",
-                    "syntactic_check": "PASS",
-                    "grounding_check": "PASS",
-                    "verdict": "PASS",
-                    "failure_mode": "NONE",
-                    "justification": "Matches candidate",
-                    "proposed_correction": None,
-                }
-            ]
-        }
-        
-        # Second call: comb crop audit returns OVERTURNED to 0397HC
-        audit_resp = {
-            "audit_verdict": "OVERTURNED",
-            "conflated_slots": [
-                {
-                    "slot_index": 5,
-                    "candidate_char": "4",
-                    "falsification_reason": "Letter C touches baseline tick mark, giving the illusion of a closed 4 stem",
-                    "corrected_char": "C",
-                }
-            ],
-            "final_verified_text": "0397HC",
-            "confidence_score": 0.98,
-            "forensic_notes": "Forensic comb audit confirmed slot 6 is C touching vertical tick mark.",
-        }
-        
-        mock_client.generate_content_async = AsyncMock(side_effect=[main_eval_resp, audit_resp])
-        
-        panel = Stage2JudgePanel(client=mock_client)
-        report = asyncio.run(panel.evaluate_single_judge(
-            judge_idx=0,
-            document_path=tmp_path,
-            rubric=rubric,
-            candidate_extraction=candidate,
-        ))
-        
-        assert len(report.evaluations) == 1
-        reg_eval = report.evaluations[0]
-        
-        # Verify the candidate was overturned
-        assert reg_eval.field_name == "registration_id"
-        assert reg_eval.grounding_check == CheckResult.FAIL
-        assert reg_eval.verdict == CheckResult.FAIL
-        assert reg_eval.failure_mode == "TEMPLATE_INK_CONFLATION"
-        assert reg_eval.proposed_correction == "0397HC"
-        assert "Forensic comb audit" in reg_eval.justification
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    img_path = tmp_path / "intake_comb.png"
+    img = Image.new("RGB", (200, 200), color=(255, 255, 255))
+    img.save(img_path, format="PNG")
+
+    rubric = RubricSpec(
+        rubric_version="1.0",
+        document_type="IntakeForm",
+        extraction_criteria=[
+            FieldExtractionCriteria(
+                field_name="registration_id",
+                field_type="segmented_comb_box",
+                bounding_box=(0.1, 0.1, 0.3, 0.5),
+                syntactic_rules=SyntacticRule(required=True, type="string"),
+                semantic_grounding_rules=SemanticGroundingRule(
+                    source_section="HEADER",
+                    verification_criteria="Registration ID",
+                    failure_modes=["TEMPLATE_INK_CONFLATION"],
+                ),
+            )
+        ],
+    )
+
+    # Candidate value was misread as 0397H4 (C touching tick was read as 4)
+    candidate = {"registration_id": "0397H4"}
+
+    # Mock GeminiClient
+    mock_client = MagicMock()
+
+    # First call: main document evaluation returns PASS initially
+    main_eval_resp = {
+        "evaluations": [
+            {
+                "field_name": "registration_id",
+                "syntactic_check": "PASS",
+                "grounding_check": "PASS",
+                "verdict": "PASS",
+                "failure_mode": "NONE",
+                "justification": "Matches candidate",
+                "proposed_correction": None,
+            }
+        ]
+    }
+
+    # Second call: comb crop audit returns OVERTURNED to 0397HC
+    audit_resp = {
+        "audit_verdict": "OVERTURNED",
+        "conflated_slots": [
+            {
+                "slot_index": 5,
+                "candidate_char": "4",
+                "falsification_reason": "Letter C touches baseline tick mark, giving the illusion of a closed 4 stem",
+                "corrected_char": "C",
+            }
+        ],
+        "final_verified_text": "0397HC",
+        "confidence_score": 0.98,
+        "forensic_notes": "Forensic comb audit confirmed slot 6 is C touching vertical tick mark.",
+    }
+
+    mock_client.generate_content_async = AsyncMock(side_effect=[main_eval_resp, audit_resp])
+
+    panel = Stage2JudgePanel(client=mock_client)
+    report = asyncio.run(panel.evaluate_single_judge(
+        judge_idx=0,
+        document_path=str(img_path),
+        rubric=rubric,
+        candidate_extraction=candidate,
+    ))
+
+    assert len(report.evaluations) == 1
+    reg_eval = report.evaluations[0]
+
+    # Verify the candidate was overturned
+    assert reg_eval.field_name == "registration_id"
+    assert reg_eval.grounding_check == CheckResult.FAIL
+    assert reg_eval.verdict == CheckResult.FAIL
+    assert reg_eval.failure_mode == "TEMPLATE_INK_CONFLATION"
+    assert reg_eval.proposed_correction == "0397HC"
+    assert "Forensic comb audit" in reg_eval.justification
 
 
-def test_stage1_extractor_comb_intercept():
+def test_stage1_extractor_comb_intercept(tmp_path):
     """Verifies that Stage 1 extract runs high-res comb crop extraction for segmented_comb_box fields."""
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        tmp_path = tmp.name
-        img = Image.new("RGB", (200, 200), color=(255, 255, 255))
-        img.save(tmp_path, format="PNG")
-        
-    try:
-        rubric = RubricSpec(
-            rubric_version="1.0",
-            document_type="IntakeForm",
-            extraction_criteria=[
-                FieldExtractionCriteria(
-                    field_name="registration_id",
-                    field_type="segmented_comb_box",
-                    bounding_box=(0.1, 0.1, 0.3, 0.5),
-                    syntactic_rules=SyntacticRule(required=True, type="string"),
-                    semantic_grounding_rules=SemanticGroundingRule(
-                        source_section="HEADER",
-                        verification_criteria="Registration ID",
-                    ),
-                )
-            ],
-        )
-        
-        mock_client = MagicMock()
-        # Primary full-page extraction returns candidate with 0397H4
-        primary_resp = {"registration_id": "0397H4"}
-        # High-res comb crop extraction returns slot-level output with corrected text 0397HC
-        crop_resp = {
-            "segmented_slots": [
-                {"slot_number": 1, "detected_character": "0", "stroke_confidence": "HIGH"},
-                {"slot_number": 2, "detected_character": "3", "stroke_confidence": "HIGH"},
-                {"slot_number": 3, "detected_character": "9", "stroke_confidence": "HIGH"},
-                {"slot_number": 4, "detected_character": "7", "stroke_confidence": "HIGH"},
-                {"slot_number": 5, "detected_character": "H", "stroke_confidence": "HIGH"},
-                {"slot_number": 6, "detected_character": "C", "stroke_confidence": "HIGH"},
-            ],
-            "extracted_text": "0397HC",
-        }
-        mock_client.generate_content.side_effect = [primary_resp, crop_resp]
-        
-        extractor = Stage1Extractor(client=mock_client)
-        candidate = extractor.extract(document_path=tmp_path, rubric=rubric)
-        
-        assert candidate["registration_id"] == "0397HC"
-        assert mock_client.generate_content.call_count == 2
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    img_path = tmp_path / "stage1_comb.png"
+    img = Image.new("RGB", (200, 200), color=(255, 255, 255))
+    img.save(img_path, format="PNG")
+
+    rubric = RubricSpec(
+        rubric_version="1.0",
+        document_type="IntakeForm",
+        extraction_criteria=[
+            FieldExtractionCriteria(
+                field_name="registration_id",
+                field_type="segmented_comb_box",
+                bounding_box=(0.1, 0.1, 0.3, 0.5),
+                syntactic_rules=SyntacticRule(required=True, type="string"),
+                semantic_grounding_rules=SemanticGroundingRule(
+                    source_section="HEADER",
+                    verification_criteria="Registration ID",
+                ),
+            )
+        ],
+    )
+
+    mock_client = MagicMock()
+    # Primary full-page extraction returns candidate with 0397H4
+    primary_resp = {"registration_id": "0397H4"}
+    # High-res comb crop extraction returns slot-level output with corrected text 0397HC
+    crop_resp = {
+        "segmented_slots": [
+            {"slot_number": 1, "detected_character": "0", "stroke_confidence": "HIGH"},
+            {"slot_number": 2, "detected_character": "3", "stroke_confidence": "HIGH"},
+            {"slot_number": 3, "detected_character": "9", "stroke_confidence": "HIGH"},
+            {"slot_number": 4, "detected_character": "7", "stroke_confidence": "HIGH"},
+            {"slot_number": 5, "detected_character": "H", "stroke_confidence": "HIGH"},
+            {"slot_number": 6, "detected_character": "C", "stroke_confidence": "HIGH"},
+        ],
+        "extracted_text": "0397HC",
+    }
+    mock_client.generate_content.side_effect = [primary_resp, crop_resp]
+
+    extractor = Stage1Extractor(client=mock_client)
+    candidate = extractor.extract(document_path=str(img_path), rubric=rubric)
+
+    assert candidate["registration_id"] == "0397HC"
+    assert mock_client.generate_content.call_count == 2
 
 
 def test_suppress_vertical_ticks_black_ink():
@@ -346,121 +329,110 @@ def test_auto_detect_comb_rois_on_synthetic_form():
     assert 0.65 <= xmax <= 0.75, f"xmax {xmax} should be near 0.69"
 
 
-def test_stage2_judge_auto_detect_comb_roi_fallback():
+def test_stage2_judge_auto_detect_comb_roi_fallback(tmp_path):
     """Verifies that Stage 2 falls back to auto_detect_comb_rois when bounding_box is None."""
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        tmp_path = tmp.name
-        # Create image with comb box
-        img = np.full((600, 800, 3), 255, dtype=np.uint8)
-        img[200:202, 250:550] = [50, 50, 50]
-        for x in range(250, 551, 50):
-            img[180:200, x:x + 2] = [50, 50, 50]
-        Image.fromarray(img).save(tmp_path, format="PNG")
+    img_path = tmp_path / "auto_comb.png"
+    img = np.full((600, 800, 3), 255, dtype=np.uint8)
+    img[200:202, 250:550] = [50, 50, 50]
+    for x in range(250, 551, 45):
+        img[180:200, x:x + 2] = [50, 50, 50]
+    Image.fromarray(img).save(img_path, format="PNG")
 
-    try:
-        # Rubric has segmented_comb_box but NO bounding_box
-        rubric = RubricSpec(
-            rubric_version="1.0",
-            document_type="Form",
-            extraction_criteria=[
-                FieldExtractionCriteria(
-                    field_name="comb_id",
-                    field_type="segmented_comb_box",
-                    bounding_box=None,
-                    syntactic_rules=SyntacticRule(required=True, type="string"),
-                    semantic_grounding_rules=SemanticGroundingRule(
-                        source_section="ID",
-                        verification_criteria="ID",
-                        failure_modes=["TEMPLATE_INK_CONFLATION"],
-                    ),
-                )
-            ],
-        )
-        candidate = {"comb_id": "0397H4"}
-        mock_client = MagicMock()
-        main_resp = {
-            "evaluations": [
-                {
-                    "field_name": "comb_id",
-                    "syntactic_check": "PASS",
-                    "grounding_check": "PASS",
-                    "verdict": "PASS",
-                    "failure_mode": "NONE",
-                    "justification": "Candidate value",
-                    "proposed_correction": None,
-                }
-            ]
-        }
-        audit_resp = {
-            "audit_verdict": "OVERTURNED",
-            "conflated_slots": [
-                {
-                    "slot_index": 5,
-                    "candidate_char": "4",
-                    "falsification_reason": "Letter C touches baseline tick",
-                    "corrected_char": "C",
-                }
-            ],
-            "final_verified_text": "0397HC",
-            "confidence_score": 0.99,
-            "forensic_notes": "Overturned 4 to C",
-        }
-        mock_client.generate_content_async = AsyncMock(side_effect=[main_resp, audit_resp])
+    # Rubric has segmented_comb_box but NO bounding_box
+    rubric = RubricSpec(
+        rubric_version="1.0",
+        document_type="Form",
+        extraction_criteria=[
+            FieldExtractionCriteria(
+                field_name="comb_id",
+                field_type="segmented_comb_box",
+                bounding_box=None,
+                syntactic_rules=SyntacticRule(required=True, type="string"),
+                semantic_grounding_rules=SemanticGroundingRule(
+                    source_section="ID",
+                    verification_criteria="ID",
+                    failure_modes=["TEMPLATE_INK_CONFLATION"],
+                ),
+            )
+        ],
+    )
+    candidate = {"comb_id": "0397H4"}
+    mock_client = MagicMock()
+    main_resp = {
+        "evaluations": [
+            {
+                "field_name": "comb_id",
+                "syntactic_check": "PASS",
+                "grounding_check": "PASS",
+                "verdict": "PASS",
+                "failure_mode": "NONE",
+                "justification": "Candidate value",
+                "proposed_correction": None,
+            }
+        ]
+    }
+    audit_resp = {
+        "audit_verdict": "OVERTURNED",
+        "conflated_slots": [
+            {
+                "slot_index": 5,
+                "candidate_char": "4",
+                "falsification_reason": "Letter C touches baseline tick",
+                "corrected_char": "C",
+            }
+        ],
+        "final_verified_text": "0397HC",
+        "confidence_score": 0.99,
+        "forensic_notes": "Overturned 4 to C",
+    }
+    mock_client.generate_content_async = AsyncMock(side_effect=[main_resp, audit_resp])
 
-        panel = Stage2JudgePanel(client=mock_client)
-        report = asyncio.run(panel.evaluate_single_judge(
-            judge_idx=0,
-            document_path=tmp_path,
-            rubric=rubric,
-            candidate_extraction=candidate,
-        ))
+    panel = Stage2JudgePanel(client=mock_client)
+    report = asyncio.run(panel.evaluate_single_judge(
+        judge_idx=0,
+        document_path=str(img_path),
+        rubric=rubric,
+        candidate_extraction=candidate,
+    ))
 
-        assert len(report.evaluations) == 1
-        ev = report.evaluations[0]
-        assert ev.verdict == CheckResult.FAIL
-        assert ev.failure_mode == "TEMPLATE_INK_CONFLATION"
-        assert ev.proposed_correction == "0397HC"
-        # Verify two calls were made (main eval + comb crop audit)
-        assert mock_client.generate_content_async.call_count == 2
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    assert len(report.evaluations) == 1
+    ev = report.evaluations[0]
+    assert ev.verdict == CheckResult.FAIL
+    assert ev.failure_mode == "TEMPLATE_INK_CONFLATION"
+    assert ev.proposed_correction == "0397HC"
+    # Verify two calls were made (main eval + comb crop audit)
+    assert mock_client.generate_content_async.call_count == 2
 
 
-def test_stage1_extractor_maintains_zero_thinking():
+def test_stage1_extractor_maintains_zero_thinking(tmp_path):
     """Verifies that Stage 1 primary extractor strictly uses thinking_budget=0."""
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        tmp_path = tmp.name
-        img = Image.new("RGB", (100, 100), color=(255, 255, 255))
-        img.save(tmp_path, format="PNG")
+    img_path = tmp_path / "zero_thinking.png"
+    img = Image.new("RGB", (100, 100), color=(255, 255, 255))
+    img.save(img_path, format="PNG")
 
-    try:
-        rubric = RubricSpec(
-            rubric_version="1.0",
-            document_type="Form",
-            extraction_criteria=[
-                FieldExtractionCriteria(
-                    field_name="name",
-                    syntactic_rules=SyntacticRule(required=True, type="string"),
-                    semantic_grounding_rules=SemanticGroundingRule(
-                        source_section="SEC1",
-                        verification_criteria="Name",
-                    ),
-                )
-            ],
-        )
-        mock_client = MagicMock()
-        mock_client.generate_content.return_value = {"name": "Test User"}
+    rubric = RubricSpec(
+        rubric_version="1.0",
+        document_type="Form",
+        extraction_criteria=[
+            FieldExtractionCriteria(
+                field_name="name",
+                syntactic_rules=SyntacticRule(required=True, type="string"),
+                semantic_grounding_rules=SemanticGroundingRule(
+                    source_section="SEC1",
+                    verification_criteria="Name",
+                ),
+            )
+        ],
+    )
+    mock_client = MagicMock()
+    mock_client.generate_content.return_value = {"name": "Test User"}
 
-        extractor = Stage1Extractor(client=mock_client)
-        extractor.extract(document_path=tmp_path, rubric=rubric)
+    extractor = Stage1Extractor(client=mock_client)
+    extractor.extract(document_path=str(img_path), rubric=rubric)
 
-        assert mock_client.generate_content.call_count == 1
-        call_kwargs = mock_client.generate_content.call_args.kwargs
-        assert call_kwargs.get("thinking_budget") == 0, "Stage 1 must strictly have thinking_budget=0"
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    assert mock_client.generate_content.call_count == 1
+    call_kwargs = mock_client.generate_content.call_args.kwargs
+    assert call_kwargs.get("thinking_budget") == 0, "Stage 1 must strictly have thinking_budget=0"
 
 
 def test_stage2_judge_model_and_thinking_configuration():
@@ -668,4 +640,89 @@ def test_comb_audit_fails_closed_when_primary_judge_omits_field():
     assert evals_overturned[0].grounding_check == CheckResult.FAIL
     assert evals_overturned[0].failure_mode == "TEMPLATE_INK_CONFLATION"
     assert evals_overturned[0].proposed_correction == "0397HC"
+
+
+def test_stage1_parse_comb_crop_text_handles_malformed_slots_and_zero():
+    assert Stage1Extractor._parse_comb_crop_text({"extracted_text": 0}) == "0"
+    assert Stage1Extractor._parse_comb_crop_text({"segmented_slots": "not-a-list"}) == ""
+    assert (
+        Stage1Extractor._parse_comb_crop_text(
+            {"segmented_slots": [None, "bad", {"detected_character": 0}, {"detected_character": "A"}]}
+        )
+        == "0A"
+    )
+
+
+def test_comb_audit_updates_duplicates_and_preserves_syntactic_failure_mode():
+    from pdf_consensus_evaluator.models import JudgeEvaluation
+
+    # Duplicate evaluations must both be updated on CONFIRMED and preserve syntactic FAIL mode
+    evals = [
+        JudgeEvaluation(
+            field_name="reg_id",
+            syntactic_check=CheckResult.FAIL,
+            grounding_check=CheckResult.FAIL,
+            verdict=CheckResult.FAIL,
+            failure_mode="TEMPLATE_INK_CONFLATION",
+            justification="",
+            proposed_correction="0397HC",
+        ),
+        JudgeEvaluation(
+            field_name="reg_id",
+            syntactic_check=CheckResult.PASS,
+            grounding_check=CheckResult.FAIL,
+            verdict=CheckResult.FAIL,
+            failure_mode="TEMPLATE_INK_CONFLATION",
+            justification="",
+            proposed_correction="0397HC",
+        ),
+    ]
+    Stage2JudgePanel._apply_comb_audit_result(
+        evaluations=evals,
+        field_name="reg_id",
+        cand_val="0397H4",
+        audit_raw={"audit_verdict": "CONFIRMED", "forensic_notes": "Ink matches candidate."},
+    )
+    assert evals[0].grounding_check == CheckResult.PASS
+    assert evals[0].verdict == CheckResult.FAIL
+    assert evals[0].failure_mode == "FORMAT_MISMATCH"
+    assert evals[1].verdict == CheckResult.PASS
+    assert evals[1].failure_mode == "NONE"
+
+
+def test_comb_filter_rejects_empty_arrays_and_invalid_params():
+    empty = np.zeros((0, 10, 3), dtype=np.uint8)
+    with pytest.raises(ValueError):
+        suppress_vertical_ticks(empty)
+    with pytest.raises(ValueError):
+        suppress_comb_lines(empty)
+
+    img = np.full((20, 20, 3), 255, dtype=np.uint8)
+    with pytest.raises(ValueError):
+        suppress_vertical_ticks(img, min_tick_height=0)
+    with pytest.raises(ValueError):
+        suppress_vertical_ticks(img, max_tick_width=-1)
+    with pytest.raises(ValueError):
+        crop_field_roi(img, (0.1, 0.1, 0.5, 0.5), padding_px=1.5)  # type: ignore[arg-type]
+
+
+def test_stage2_and_pipeline_reject_invalid_init_bounds():
+    from pdf_consensus_evaluator.pipeline import ExtractionConsensusPipeline
+
+    with pytest.raises(ValueError):
+        Stage2JudgePanel(num_judges=0)
+    with pytest.raises(ValueError):
+        Stage2JudgePanel(thinking_budget=-1)
+    with pytest.raises(ValueError):
+        Stage2JudgePanel(judge_timeout=float("nan"))
+    with pytest.raises(ValueError):
+        Stage2JudgePanel(model="bad/model?x=1")
+    with pytest.raises(ValueError):
+        Stage1Extractor(model="bad/model?x=1")
+    with pytest.raises(ValueError):
+        ExtractionConsensusPipeline(api_key="test-key", judge_timeout=0)
+
+    pipe = ExtractionConsensusPipeline(api_key="test-key", judge_timeout=12.0)
+    assert pipe.client.timeout == 12.0
+
 

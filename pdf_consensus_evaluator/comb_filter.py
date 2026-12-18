@@ -47,9 +47,9 @@ _ROW_ENTRY_DENSITY = 0.01
 _ROW_EXIT_DENSITY = 0.005
 
 
-def is_image_file(file_path: str) -> bool:
+def is_image_file(file_path: Union[str, os.PathLike]) -> bool:
     """Returns True if file_path has a supported raster image extension."""
-    return os.path.splitext(file_path)[1].lower() in IMAGE_EXTENSIONS
+    return os.path.splitext(os.fspath(file_path))[1].lower() in IMAGE_EXTENSIONS
 
 
 def _pil_to_bgr(pil_img: Image.Image) -> np.ndarray:
@@ -101,7 +101,7 @@ def _validate_bbox_norm(bbox_norm: Tuple[float, float, float, float]) -> Tuple[f
 
 
 def _load_bgr(
-    source: Union[str, bytes, np.ndarray, Image.Image],
+    source: Union[str, os.PathLike, bytes, np.ndarray, Image.Image],
     *,
     copy: bool = True,
 ) -> np.ndarray:
@@ -116,19 +116,20 @@ def _load_bgr(
                 return img
         with Image.open(io.BytesIO(source)) as pil_img:
             return _pil_to_bgr(pil_img)
-    if isinstance(source, str):
+    if isinstance(source, (str, os.PathLike)):
+        path_str = os.fspath(source)
         if HAS_CV2:
-            img = cv2.imread(source)
+            img = cv2.imread(path_str)
             if img is not None:
                 return img
-        with Image.open(source) as pil_img:
+        with Image.open(path_str) as pil_img:
             return _pil_to_bgr(pil_img)
     if isinstance(source, Image.Image):
         return _pil_to_bgr(source)
     raise TypeError(f"Unsupported image source type: {type(source)}")
 
 
-def load_image(source: Union[str, bytes, np.ndarray, Image.Image]) -> np.ndarray:
+def load_image(source: Union[str, os.PathLike, bytes, np.ndarray, Image.Image]) -> np.ndarray:
     """Loads an image from a file path, byte buffer, PIL Image, or NumPy array into BGR format."""
     return _load_bgr(source, copy=True)
 
@@ -151,7 +152,7 @@ def _binary_open_vertical(mask: np.ndarray, min_run: int) -> np.ndarray:
 
 
 def crop_field_roi(
-    image: Union[np.ndarray, Image.Image, str, bytes],
+    image: Union[np.ndarray, Image.Image, str, os.PathLike, bytes],
     bbox_norm: Tuple[float, float, float, float],
     padding_px: int = 15,
     padding_ratio: Optional[float] = None,
@@ -179,7 +180,7 @@ def crop_field_roi(
         pad_y = int(h * padding_ratio)
         pad_x = int(w * padding_ratio)
     else:
-        if isinstance(padding_px, bool) or padding_px < 0:
+        if isinstance(padding_px, bool) or not isinstance(padding_px, int) or padding_px < 0:
             raise ValueError(f"padding_px must be a non-negative integer, got {padding_px!r}")
         pad_y = pad_x = padding_px
 
@@ -206,7 +207,14 @@ def suppress_vertical_ticks(
     Operates on both black ink and gray/black template lines. Differentiates thin vertical
     linear segments (comb ticks and cell dividers) from curved and thick pen strokes.
     """
+    if isinstance(min_tick_height, bool) or not isinstance(min_tick_height, int) or min_tick_height < 1:
+        raise ValueError(f"min_tick_height must be an int >= 1, got {min_tick_height!r}")
+    if isinstance(max_tick_width, bool) or not isinstance(max_tick_width, int) or max_tick_width < 0:
+        raise ValueError(f"max_tick_width must be an int >= 0, got {max_tick_width!r}")
+
     normalized = _ensure_bgr(img_bgr, copy=False)
+    if normalized.shape[0] == 0 or normalized.shape[1] == 0:
+        raise ValueError(f"Cannot filter empty image with shape {normalized.shape}")
 
     if HAS_CV2:
         gray = cv2.cvtColor(normalized, cv2.COLOR_BGR2GRAY)
@@ -242,6 +250,8 @@ def suppress_comb_lines(
     Handles both colored pen ink (e.g., blue/purple) and black ballpoint ink.
     """
     img_bgr = _load_bgr(crop_bgr, copy=False)
+    if img_bgr.shape[0] == 0 or img_bgr.shape[1] == 0:
+        raise ValueError(f"Cannot filter empty image with shape {img_bgr.shape}")
 
     if HAS_CV2:
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
@@ -268,7 +278,7 @@ def suppress_comb_lines(
 
 
 def auto_detect_comb_rois(
-    image: Union[np.ndarray, Image.Image, str, bytes],
+    image: Union[np.ndarray, Image.Image, str, os.PathLike, bytes],
     min_width_ratio: float = 0.08,
 ) -> List[Tuple[float, float, float, float]]:
     """Automatically locates candidate segmented comb box or grid ROIs on a form image."""
@@ -292,11 +302,11 @@ def auto_detect_comb_rois(
         if len(active_cols) == 0:
             return
         c_start, c_end = active_cols[0], active_cols[-1]
-        if (c_end - c_start) / w >= min_width_ratio:
+        if (c_end - c_start + 1) / w >= min_width_ratio:
             ymin = max(0.0, float(start_r) / h)
             xmin = max(0.0, float(c_start) / w)
             ymax = min(1.0, float(end_r) / h)
-            xmax = min(1.0, float(c_end) / w)
+            xmax = min(1.0, float(c_end + 1) / w)
             rois.append((ymin, xmin, ymax, xmax))
 
     in_row = False
@@ -317,7 +327,7 @@ def auto_detect_comb_rois(
 
 
 def prepare_crop_payload(
-    full_image_bgr: Union[np.ndarray, Image.Image, str, bytes],
+    full_image_bgr: Union[np.ndarray, Image.Image, str, os.PathLike, bytes],
     bbox_norm: Tuple[float, float, float, float],
     padding_px: Optional[int] = None,
     padding_ratio: Optional[float] = None,

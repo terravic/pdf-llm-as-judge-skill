@@ -257,3 +257,44 @@ def test_dashboard_escapes_thinking_budget_and_shipped_html_has_security_guards(
     assert "new EventSource(sseUrl)" not in shipped
     assert 'bbox.join(", ")' not in shipped
     assert "j <= Number(c.agreement_count" not in shipped
+
+
+def test_dashboard_detect_host_theme_handles_missing_home_and_renders_a11y_and_guards(monkeypatch):
+    from pathlib import Path
+    from pdf_consensus_evaluator.dashboard_generator import _detect_host_system_theme
+
+    monkeypatch.delenv("SYSTEM_THEME", raising=False)
+    monkeypatch.delenv("GTK_THEME", raising=False)
+    monkeypatch.setattr("shutil.which", lambda _: None)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError("no home"))))
+    assert _detect_host_system_theme() == "light"
+
+    # Partial report with None counts must not crash template rendering
+    html_out = _build_html_template(
+        report={
+            "document_type": "PartialDoc",
+            "total_fields": None,
+            "accepted_field_count": None,
+            "contested_field_count": None,
+            "rejected_field_count": None,
+            "quorum_metadata": {"requested_judges": None, "successful_judges": None},
+            "audit_trail": [{"field_name": "f1", "agreement_count": None, "total_judges": None}],
+            "consensus_breakdown": {},
+            "judge_reports": [],
+        },
+        doc_b64="",
+        mime_type="application/pdf",
+        doc_filename="test.pdf",
+        doc_path_hint="test.pdf",
+        rubric={},
+        system_theme="light",
+        available_models=["gemini-3.8-flash"],
+    )
+    assert 'aria-controls="tab-pdf-rubric"' in html_out
+    assert 'aria-labelledby="nav-tab-1"' in html_out
+    assert 'id="consensus-quorum-label"' in html_out
+    assert "updateNodeMapHover()" in html_out
+    assert "fallbackCopyText(" in html_out
+    assert "isPlainObject(" in html_out
+    assert "STATE.pdf.loadSeq" in html_out
+

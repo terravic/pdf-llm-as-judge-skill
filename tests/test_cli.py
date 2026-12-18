@@ -38,6 +38,12 @@ def _load_evaluate_candidate_module():
         ["--min-pass-ratio", "-0.1"],
         ["--api-key", ""],
         ["--api-key", "   "],
+        ["--judge-model", ""],
+        ["--judge-model", "bad/model?x=1"],
+        ["--extractor-model", "bad/model?x=1"],
+        ["--candidate-json", ""],
+        ["--output", ""],
+        ["--dashboard", ""],
     ],
 )
 def test_cli_rejects_invalid_numeric_and_api_key_bounds(extra_args):

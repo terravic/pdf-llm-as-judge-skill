@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -46,12 +47,31 @@ class Stage2JudgePanel:
         judge_timeout: float = DEFAULT_JUDGE_TIMEOUT,
         base_temperature: float = 0.7,
     ):
+        GeminiClient.validate_model_id(model)
+        if isinstance(thinking_budget, bool) or not isinstance(thinking_budget, int) or thinking_budget < 0:
+            raise ValueError(f"thinking_budget must be an int >= 0, got {thinking_budget!r}")
+        if isinstance(num_judges, bool) or not isinstance(num_judges, int) or num_judges < 1:
+            raise ValueError(f"num_judges must be an int >= 1, got {num_judges!r}")
+        if (
+            isinstance(judge_timeout, bool)
+            or not isinstance(judge_timeout, (int, float))
+            or not math.isfinite(judge_timeout)
+            or judge_timeout <= 0
+        ):
+            raise ValueError(f"judge_timeout must be a finite number > 0, got {judge_timeout!r}")
+        if (
+            isinstance(base_temperature, bool)
+            or not isinstance(base_temperature, (int, float))
+            or not math.isfinite(base_temperature)
+        ):
+            raise ValueError(f"base_temperature must be a finite number, got {base_temperature!r}")
+
         self.client = client or GeminiClient()
         self.model = model
         self.thinking_budget = thinking_budget
         self.num_judges = num_judges
-        self.judge_timeout = judge_timeout
-        self.base_temperature = base_temperature
+        self.judge_timeout = float(judge_timeout)
+        self.base_temperature = float(base_temperature)
 
     @staticmethod
     def _is_image_file(path: str) -> bool:
@@ -217,15 +237,18 @@ class Stage2JudgePanel:
         cand_val: Any,
         audit_raw: Dict[str, Any],
     ) -> None:
-        audit_verdict = str(audit_raw.get("audit_verdict", "")).strip().upper()
+        if not isinstance(audit_raw, dict):
+            return
+        audit_verdict = str(audit_raw.get("audit_verdict") or "").strip().upper()
         final_text = audit_raw.get("final_verified_text")
-        forensic_notes = audit_raw.get("forensic_notes", "")
+        notes_raw = audit_raw.get("forensic_notes")
+        forensic_notes = str(notes_raw) if notes_raw is not None else ""
 
-        matching_eval = next((e for e in evaluations if e.field_name == field_name), None)
+        matching_evals = [e for e in evaluations if e.field_name == field_name]
 
         if audit_verdict == "OVERTURNED":
-            if matching_eval is None:
-                matching_eval = JudgeEvaluation(
+            if not matching_evals:
+                created = JudgeEvaluation(
                     field_name=field_name,
                     syntactic_check=CheckResult.FAIL,
                     grounding_check=CheckResult.FAIL,
@@ -234,29 +257,33 @@ class Stage2JudgePanel:
                     justification="",
                     proposed_correction=None,
                 )
-                evaluations.append(matching_eval)
-            matching_eval.grounding_check = CheckResult.FAIL
-            matching_eval.verdict = CheckResult.FAIL
-            matching_eval.failure_mode = FailureMode.TEMPLATE_INK_CONFLATION.value
-            matching_eval.justification = (
+                evaluations.append(created)
+                matching_evals = [created]
+            note = (
                 forensic_notes
                 or f"Forensic comb audit overturned candidate '{cand_val}': conflated comb lines/tick marks with pen strokes."
             )
-            matching_eval.proposed_correction = final_text
+            for matching_eval in matching_evals:
+                matching_eval.grounding_check = CheckResult.FAIL
+                matching_eval.verdict = CheckResult.FAIL
+                matching_eval.failure_mode = FailureMode.TEMPLATE_INK_CONFLATION.value
+                matching_eval.justification = note
+                matching_eval.proposed_correction = final_text
             return
 
-        if audit_verdict == "CONFIRMED" and matching_eval is not None:
-            if matching_eval.failure_mode == FailureMode.TEMPLATE_INK_CONFLATION.value:
-                matching_eval.grounding_check = CheckResult.PASS
-                matching_eval.verdict = (
-                    CheckResult.PASS
-                    if matching_eval.syntactic_check == CheckResult.PASS
-                    else CheckResult.FAIL
-                )
-                matching_eval.failure_mode = FailureMode.NONE.value
-                matching_eval.proposed_correction = None
-            if forensic_notes and not matching_eval.justification:
-                matching_eval.justification = forensic_notes
+        if audit_verdict == "CONFIRMED" and matching_evals:
+            for matching_eval in matching_evals:
+                if matching_eval.failure_mode == FailureMode.TEMPLATE_INK_CONFLATION.value:
+                    matching_eval.grounding_check = CheckResult.PASS
+                    if matching_eval.syntactic_check == CheckResult.PASS:
+                        matching_eval.verdict = CheckResult.PASS
+                        matching_eval.failure_mode = FailureMode.NONE.value
+                    else:
+                        matching_eval.verdict = CheckResult.FAIL
+                        matching_eval.failure_mode = FailureMode.FORMAT_MISMATCH.value
+                    matching_eval.proposed_correction = None
+                if forensic_notes and not matching_eval.justification:
+                    matching_eval.justification = forensic_notes
 
     async def _audit_comb_fields_async(
         self,

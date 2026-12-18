@@ -235,7 +235,7 @@ All sample files in `samples/` and `output/` are synthetic datasets created stri
 
 ### Requirements
 - Python `3.10` or higher
-- Python packages: `requests`, `pypdf`, `pyyaml` (plus `Pillow`, `numpy`, and `pytest` for image filtering and test execution)
+- Python packages: `requests`, `Pillow`, `numpy` (plus `pytest` and `pytest-asyncio` for test execution, and optional `opencv-python-headless` for accelerated comb filtering)
 
 ### Setup and Authentication
 
@@ -252,8 +252,8 @@ All sample files in `samples/` and `output/` are synthetic datasets created stri
    ```
    Optional environment overrides when using cloud project routing:
    ```bash
-   export VERTEX_PROJECT="your-project-id"
-   export VERTEX_LOCATION="us-central1"
+   export GOOGLE_CLOUD_PROJECT="your-project-id"
+   export GOOGLE_CLOUD_LOCATION="us-central1"
    ```
 
    #### Option B: API Key Authentication
@@ -295,7 +295,7 @@ python3 scripts/evaluate_candidate.py \
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--document`, `--image`, `--pdf` | String | Required | Relative or local path to input document (`.pdf`, `.jpeg`, `.jpg`, `.png`, `.webp`, `.heic`) |
+| `--document`, `--image`, `--pdf` | String | Required | Relative or local path to input document (`.pdf`, `.jpeg`, `.jpg`, `.png`, `.webp`, `.heic`, `.heif`, `.gif`, `.tif`, `.tiff`, `.bmp`) |
 | `--rubric` | String | Required | Path to JSON rubric specification file |
 | `--candidate-json` | String | `None` | Pre-extracted candidate JSON (skips Stage 1 extraction) |
 | `--output` | String | `None` | File path to write structured JSON report |

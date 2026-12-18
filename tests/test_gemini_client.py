@@ -242,3 +242,59 @@ def test_discover_available_models_respects_explicit_api_key_and_header_auth(mon
     assert "key=" not in called_url
     assert "explicit-discovery-key" not in called_url
     assert called_headers == {"x-goog-api-key": "explicit-discovery-key"}
+
+
+def test_discover_models_fails_closed_on_invalid_project_without_direct_oauth_fallback(monkeypatch):
+    """Invalid project_id must NOT silently fall through to direct OAuth generativelanguage endpoint."""
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "bad/project?evil=1")
+    monkeypatch.setenv("GOOGLE_OAUTH_ACCESS_TOKEN", "fake-oauth-token")
+
+    client = GeminiClient()
+    with patch("requests.get") as mock_get:
+        assert client.discover_models() == []
+    assert mock_get.call_count == 0
+
+
+def test_extract_response_result_handles_malformed_shapes_and_thought_parts():
+    client = GeminiClient(api_key="test-key")
+
+    for malformed in (
+        {"candidates": None},
+        {"candidates": ["not-a-dict"]},
+        {"candidates": [{"content": None}]},
+        {"candidates": [{"content": {"parts": None}}]},
+    ):
+        with pytest.raises(ValueError):
+            client._extract_response_result(malformed, response_json=True)
+
+    # Thinking parts must not corrupt answer JSON
+    thinking_resp = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "Reasoning with {braces} inside thought..."},
+                        {"text": '{"patient_full_name": "Jane Doe"}'},
+                    ]
+                }
+            }
+        ]
+    }
+    assert client._extract_response_result(thinking_resp, response_json=True) == {
+        "patient_full_name": "Jane Doe"
+    }
+
+    # Preamble containing non-JSON braces before valid JSON object
+    assert client._clean_and_parse_json('Format {field} note:\n{"ok": true}') == {"ok": True}
+
+
+def test_client_rejects_nan_and_bool_numeric_config():
+    for bad_timeout in (float("nan"), float("inf"), 0, -1, True):
+        with pytest.raises(ValueError, match="timeout"):
+            GeminiClient(api_key="test-key", timeout=bad_timeout)
+    with pytest.raises(ValueError, match="max_retries"):
+        GeminiClient(api_key="test-key", max_retries=True)
+    for bad_backoff in (float("nan"), -1.0, False):
+        with pytest.raises(ValueError, match="backoff_factor"):
+            GeminiClient(api_key="test-key", backoff_factor=bad_backoff)
+

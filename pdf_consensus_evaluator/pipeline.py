@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 from typing import Any, Dict, Optional
 
@@ -34,7 +35,15 @@ class ExtractionConsensusPipeline:
         judge_timeout: float = 90.0,
         min_pass_ratio: float = 0.8,
     ):
-        self.client = GeminiClient(api_key=api_key)
+        if (
+            isinstance(judge_timeout, bool)
+            or not isinstance(judge_timeout, (int, float))
+            or not math.isfinite(judge_timeout)
+            or judge_timeout <= 0
+        ):
+            raise ValueError(f"judge_timeout must be a finite number > 0, got {judge_timeout!r}")
+        # Cap underlying HTTP timeout to judge_timeout so worker threads don't outlive wait_for
+        self.client = GeminiClient(api_key=api_key, timeout=min(60.0, float(judge_timeout)))
         self.stage1 = Stage1Extractor(client=self.client, model=extractor_model)
         self.stage2 = Stage2JudgePanel(
             client=self.client,

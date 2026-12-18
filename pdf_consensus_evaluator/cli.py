@@ -8,7 +8,10 @@ import logging
 import math
 import os
 import sys
+import tempfile
 from typing import Any, Dict, Optional
+
+from pdf_consensus_evaluator.gemini_client import GeminiClient
 
 from pdf_consensus_evaluator.models import (
     DEFAULT_MODEL,
@@ -138,13 +141,30 @@ def validate_cli_args(args: argparse.Namespace, logger: logging.Logger) -> bool:
     if args.api_key is not None and not args.api_key.strip():
         logger.error("Explicit --api-key must be a non-empty string.")
         return False
+    for flag_name, attr_name in (
+        ("--extractor-model", "extractor_model"),
+        ("--judge-model", "judge_model"),
+    ):
+        model_val = getattr(args, attr_name, None)
+        if model_val is not None:
+            try:
+                GeminiClient.validate_model_id(model_val)
+            except ValueError as exc:
+                logger.error("Invalid %s: %s", flag_name, exc)
+                return False
+    if args.output is not None and not args.output.strip():
+        logger.error("Explicit --output must be a non-empty path.")
+        return False
+    if args.dashboard is not None and not args.dashboard.strip():
+        logger.error("Explicit --dashboard must be a non-empty path.")
+        return False
     if not os.path.isfile(args.document):
         logger.error("Document file not found or is not a file: %s", args.document)
         return False
     if not os.path.isfile(args.rubric):
         logger.error("Rubric file not found or is not a file: %s", args.rubric)
         return False
-    if args.candidate_json and not os.path.isfile(args.candidate_json):
+    if args.candidate_json is not None and not os.path.isfile(args.candidate_json):
         logger.error(
             "Candidate JSON file not found or is not a file: %s", args.candidate_json
         )
@@ -185,10 +205,21 @@ def write_report_and_dashboard(
 
     if args.output:
         try:
-            output_dir = os.path.dirname(os.path.abspath(args.output))
-            os.makedirs(output_dir, exist_ok=True)
-            with open(args.output, "w", encoding="utf-8") as f:
-                f.write(json_output)
+            out_abs = os.path.abspath(args.output)
+            output_dir = os.path.dirname(out_abs)
+            if output_dir:
+                os.makedirs(output_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".report_", suffix=".tmp", dir=output_dir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(json_output)
+                os.replace(tmp_path, out_abs)
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
             logger.info("Report successfully saved to: %s", args.output)
         except Exception as e:
             logger.error("Failed to write output report: %s", e)

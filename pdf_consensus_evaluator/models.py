@@ -120,6 +120,10 @@ def _parse_bounding_box(raw: Any) -> Optional[Tuple[float, float, float, float]]
         raise ValueError(
             f"Invalid bounding_box (expected ymin < ymax and xmin < xmax): {raw!r}"
         )
+    if ymax <= 0.0 or xmax <= 0.0 or ymin >= 1.0 or xmin >= 1.0:
+        raise ValueError(
+            f"Normalized bounding_box falls completely outside [0.0, 1.0]: {raw!r}"
+        )
     return (ymin, xmin, ymax, xmax)
 
 
@@ -176,12 +180,40 @@ class FieldExtractionCriteria:
             if data.get("field_type") is not None
             else syn_raw.get("field_type")
         )
+        if field_type is not None and not isinstance(field_type, str):
+            raise ValueError(
+                f"Expected str or null for 'field_type', got {type(field_type).__name__}"
+            )
         bbox_raw = (
             data.get("bounding_box")
             if data.get("bounding_box") is not None
             else syn_raw.get("bounding_box")
         )
         bbox = _parse_bounding_box(bbox_raw)
+
+        required_raw = syn_raw.get("required")
+        if required_raw is None:
+            required_val = True
+        elif isinstance(required_raw, bool):
+            required_val = required_raw
+        else:
+            raise ValueError(
+                f"Expected bool or null for 'required', got {type(required_raw).__name__}"
+            )
+
+        masking_raw = syn_raw.get("masking_allowed")
+        if masking_raw is not None and not isinstance(masking_raw, bool):
+            raise ValueError(
+                f"Expected bool or null for 'masking_allowed', got {type(masking_raw).__name__}"
+            )
+
+        min_tokens_raw = syn_raw.get("min_tokens")
+        if min_tokens_raw is not None and (
+            isinstance(min_tokens_raw, bool) or not isinstance(min_tokens_raw, int)
+        ):
+            raise ValueError(
+                f"Expected int or null for 'min_tokens', got {type(min_tokens_raw).__name__}"
+            )
 
         expected_subfields = _expect_optional(syn_raw, "expected_subfields", list)
         enum_values = _expect_optional(syn_raw, "enum_values", list)
@@ -190,11 +222,11 @@ class FieldExtractionCriteria:
         assert failure_modes is not None
 
         syn = SyntacticRule(
-            required=True if syn_raw.get("required") is None else bool(syn_raw.get("required")),
+            required=required_val,
             type=str(syn_raw.get("type") or "string"),
-            min_tokens=syn_raw.get("min_tokens"),
+            min_tokens=min_tokens_raw,
             format_regex=syn_raw.get("format_regex"),
-            masking_allowed=syn_raw.get("masking_allowed"),
+            masking_allowed=masking_raw,
             expected_subfields=expected_subfields,
             enum_values=enum_values,
             value_range=value_range,

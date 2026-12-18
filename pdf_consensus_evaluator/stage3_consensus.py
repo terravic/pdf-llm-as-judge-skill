@@ -343,7 +343,7 @@ class ConsensusEngine:
             consensus_breakdown[field_name] = {
                 "agreement_count": fc.agreement_count,
                 "total_judges": fc.total_judges,
-                "agreement_ratio": f"{fc.agreement_count}/{fc.total_judges} ({int(fc.agreement_ratio * 100)}%)",
+                "agreement_ratio": f"{fc.agreement_count}/{fc.total_judges} ({round(fc.agreement_ratio * 100)}%)",
                 "status": fc.status.value,
                 "confidence_band": fc.confidence_band,
                 "routing_action": fc.routing_action.value,

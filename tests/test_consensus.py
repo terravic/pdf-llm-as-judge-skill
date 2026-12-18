@@ -499,3 +499,32 @@ def test_empty_evaluations_reflected_in_quorum_metadata_and_deterministic_modes(
     fc = engine.evaluate_field("f1", "bad", ordered_reports)
     assert fc.failure_modes_detected == ["WRONG_ENTITY", "HALLUCINATION", "FORMAT_MISMATCH"]
 
+
+def test_agreement_ratio_percentage_uses_rounding_not_float_truncation():
+    from pdf_consensus_evaluator.models import (
+        FieldExtractionCriteria,
+        SemanticGroundingRule,
+        SyntacticRule,
+    )
+
+    engine = ConsensusEngine()
+    rubric = RubricSpec(
+        rubric_version="1.0",
+        document_type="RoundingDoc",
+        extraction_criteria=[
+            FieldExtractionCriteria(
+                field_name="f1",
+                syntactic_rules=SyntacticRule(),
+                semantic_grounding_rules=SemanticGroundingRule(),
+            )
+        ],
+    )
+    # 2/3 -> 0.667 -> must round to 67%, not truncate to 66%
+    reports = create_mock_judge_reports(
+        num_judges=3,
+        field_verdicts={"f1": [CheckResult.PASS, CheckResult.PASS, CheckResult.FAIL]},
+    )
+    report = engine.aggregate(rubric, {"f1": "val"}, reports)
+    assert report.consensus_breakdown["f1"]["agreement_ratio"] == "2/3 (67%)"
+
+

@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -77,6 +78,8 @@ def _detect_host_system_theme() -> str:
                     [gsettings_bin, "get", "org.gnome.desktop.interface", key],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=1.0,
                     check=False,
                 )
@@ -92,7 +95,7 @@ def _detect_host_system_theme() -> str:
         for line in content.splitlines():
             if line.strip().startswith("colorscheme=") and "dark" in line:
                 return "dark"
-    except OSError:
+    except (OSError, RuntimeError):
         pass
 
     return "light"
@@ -147,6 +150,15 @@ def _safe_json_for_script(obj: Any) -> str:
     )
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def generate_dashboard_html(
     report: PipelineReport,
     document_path: Optional[str] = None,
@@ -165,7 +177,8 @@ def generate_dashboard_html(
     if target_path:
         try:
             rel = os.path.relpath(target_path, os.getcwd())
-            doc_path_hint = rel if not rel.startswith("..") else target_path
+            is_outside = rel == ".." or rel.startswith(f"..{os.sep}")
+            doc_path_hint = rel.replace("\\", "/") if not is_outside else target_path
         except ValueError:
             doc_path_hint = target_path
 
@@ -218,11 +231,21 @@ def generate_dashboard_html(
     )
 
     if output_html_path:
-        out_dir = os.path.dirname(os.path.abspath(output_html_path))
+        out_abs = os.path.abspath(output_html_path)
+        out_dir = os.path.dirname(out_abs)
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
-        with open(output_html_path, "w", encoding="utf-8") as f:
-            f.write(html_content)
+        fd, tmp_path = tempfile.mkstemp(prefix=".dashboard_", suffix=".tmp", dir=out_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(html_content)
+            os.replace(tmp_path, out_abs)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     return html_content
 
@@ -456,6 +479,7 @@ def _render_judge_matrix_table_html(report: Dict[str, Any], requested_judges: in
             cls = _status_token_class("FAIL" if verdict == "ERR" else verdict)
             cells.append(
                 f'<td class="mono-cell judge-verdict-cell" '
+                f'tabindex="0" role="button" '
                 f'data-field="{fn_esc}" data-judge="{j}">'
                 f'<span class="status-pill {cls}">{html.escape(verdict)}</span>'
                 f'<span class="verdict-sub">{html.escape(sub)}</span>'
@@ -570,7 +594,7 @@ def _render_audit_rows_html(report: Dict[str, Any]) -> str:
         val = html.escape(json.dumps(item.get("candidate_value", ""), ensure_ascii=False))
         status = str(item.get("status", "UNANIMOUS_PASS"))
         cls = _status_token_class(status)
-        passes = f"{item.get('agreement_count', 0)} / {item.get('total_judges', 5)}"
+        passes = f"{_safe_int(item.get('agreement_count'), 0)} / {_safe_int(item.get('total_judges'), 0)}"
         fms = item.get("failure_modes") or []
         fm_tags = (
             " ".join(f'<span class="fm-token">{html.escape(str(m))}</span>' for m in fms)
@@ -622,19 +646,17 @@ def _build_html_template(
         else DEFAULT_THINKING_BUDGET
     )
     quorum = report.get("quorum_metadata") or {}
-    req_raw = quorum.get("requested_judges")
-    requested_judges = int(req_raw) if req_raw is not None else 5
-    succ_raw = quorum.get("successful_judges")
-    successful_judges = int(succ_raw) if succ_raw is not None else requested_judges
+    requested_judges = _safe_int(quorum.get("requested_judges"), 5)
+    successful_judges = _safe_int(quorum.get("successful_judges"), requested_judges)
     document_type = html.escape(str(report.get("document_type", "Document")))
     rubric_version = html.escape(str(report.get("rubric_version", "1.0")))
     raw_ts = str(report.get("timestamp", ""))
     timestamp = html.escape(raw_ts[:19].replace("T", " ") if raw_ts else "Live Session")
 
-    total_fields = int(report.get("total_fields", 0))
-    accepted_fields = int(report.get("accepted_field_count", 0))
-    contested_fields = int(report.get("contested_field_count", 0))
-    rejected_fields = int(report.get("rejected_field_count", 0))
+    total_fields = _safe_int(report.get("total_fields"), 0)
+    accepted_fields = _safe_int(report.get("accepted_field_count"), 0)
+    contested_fields = _safe_int(report.get("contested_field_count"), 0)
+    rejected_fields = _safe_int(report.get("rejected_field_count"), 0)
 
     brand_title_text = (
         "Multi-Agent Image Extraction & Consensus Evaluator"
@@ -1741,6 +1763,14 @@ _HTML_SHELL = r"""<!DOCTYPE html>
       flex-wrap: wrap;
     }
 
+    .nav-tab:focus-visible,
+    .ctrl-btn:focus-visible,
+    .theme-mode-btn:focus-visible,
+    .judge-verdict-cell:focus-visible {
+      outline: 2px solid var(--viz-teal);
+      outline-offset: -2px;
+    }
+
     .chart-svg {
       display: block;
       width: 100%;
@@ -1899,15 +1929,15 @@ __DATALIST_OPTIONS_HTML__
 
     <!-- Five Workflow Views (SKILL.md Contract) -->
     <nav class="tab-strip" role="tablist" aria-label="Evaluation Views">
-      <button type="button" class="nav-tab active" role="tab" aria-selected="true" data-tab="tab-pdf-rubric" id="nav-tab-1">__TAB1_LABEL__</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="tab-extraction" id="nav-tab-2">2. Primary Extraction</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="tab-judges" id="nav-tab-3">3. Judge Panel Matrix</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="tab-consensus" id="nav-tab-4">4. Consensus &amp; Routing</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="tab-audit" id="nav-tab-5">5. Provenance &amp; Audit Trail</button>
+      <button type="button" class="nav-tab active" role="tab" aria-selected="true" aria-controls="tab-pdf-rubric" data-tab="tab-pdf-rubric" id="nav-tab-1">__TAB1_LABEL__</button>
+      <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-extraction" data-tab="tab-extraction" id="nav-tab-2">2. Primary Extraction</button>
+      <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-judges" data-tab="tab-judges" id="nav-tab-3">3. Judge Panel Matrix</button>
+      <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-consensus" data-tab="tab-consensus" id="nav-tab-4">4. Consensus &amp; Routing</button>
+      <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-audit" data-tab="tab-audit" id="nav-tab-5">5. Provenance &amp; Audit Trail</button>
     </nav>
 
     <!-- TAB 1: Document & Rubric Inspector -->
-    <section id="tab-pdf-rubric" class="tab-panel active" role="tabpanel">
+    <section id="tab-pdf-rubric" class="tab-panel active" role="tabpanel" aria-labelledby="nav-tab-1">
       <div class="bento-two-col">
         <div class="bento-pane">
           <div class="pane-head">
@@ -1972,7 +2002,7 @@ __DATALIST_OPTIONS_HTML__
     </section>
 
     <!-- TAB 2: Primary Extraction -->
-    <section id="tab-extraction" class="tab-panel" role="tabpanel">
+    <section id="tab-extraction" class="tab-panel" role="tabpanel" aria-labelledby="nav-tab-2">
       <div class="bento-two-col">
         <div class="bento-pane">
           <div class="pane-head">
@@ -2038,7 +2068,7 @@ __DATALIST_OPTIONS_HTML__
     </section>
 
     <!-- TAB 3: Judge Panel Matrix -->
-    <section id="tab-judges" class="tab-panel" role="tabpanel">
+    <section id="tab-judges" class="tab-panel" role="tabpanel" aria-labelledby="nav-tab-3">
       <div class="bento-equal-col">
         <div class="bento-pane">
           <div class="pane-head">
@@ -2099,7 +2129,7 @@ __DATALIST_OPTIONS_HTML__
     </section>
 
     <!-- TAB 4: Consensus & Routing -->
-    <section id="tab-consensus" class="tab-panel" role="tabpanel">
+    <section id="tab-consensus" class="tab-panel" role="tabpanel" aria-labelledby="nav-tab-4">
       <div class="bento-equal-col">
         <div class="bento-pane">
           <div class="pane-head">
@@ -2107,7 +2137,7 @@ __DATALIST_OPTIONS_HTML__
               <h2 class="pane-title">Field Agreement Ratios</h2>
               <span class="pane-subtitle">Quorum pass percentage vs. 80% auto-accept threshold</span>
             </div>
-            <span class="mono-cell muted-cell">k / __REQUESTED_JUDGES__ passes</span>
+            <span class="mono-cell muted-cell" id="consensus-quorum-label">k / __REQUESTED_JUDGES__ passes</span>
           </div>
           <div class="viz-stage" id="consensus-chart-stage"></div>
           <div class="viz-legend">
@@ -2195,7 +2225,7 @@ __DATALIST_OPTIONS_HTML__
     </section>
 
     <!-- TAB 5: Provenance & Audit Trail -->
-    <section id="tab-audit" class="tab-panel" role="tabpanel">
+    <section id="tab-audit" class="tab-panel" role="tabpanel" aria-labelledby="nav-tab-5">
       <div class="bento-pane">
         <div class="pane-head">
           <div class="pane-title-group">
@@ -2312,6 +2342,19 @@ __DATALIST_OPTIONS_HTML__
         "image/heic",
         "image/heif"
       ]);
+
+      function isSafeImageMime(mime) {
+        return SAFE_IMAGE_MIMES.has(String(mime || "").trim().toLowerCase());
+      }
+
+      function isPlainObject(val) {
+        return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+      }
+
+      function formatSeconds(val) {
+        const num = Number(val);
+        return Number.isFinite(num) && num > 0 ? `${num.toFixed(2)}s` : "";
+      }
 
       function escHtml(val) {
         return String(val ?? "")
@@ -2507,17 +2550,32 @@ __DATALIST_OPTIONS_HTML__
       /* =========================================================================
        * 2. NAVIGATION TABS & SEARCH FILTERS (Preserves State)
        * ========================================================================= */
-      document.querySelectorAll(".nav-tab").forEach((tab) => {
-        tab.addEventListener("click", () => {
-          document.querySelectorAll(".nav-tab").forEach((t) => {
-            t.classList.remove("active");
-            t.setAttribute("aria-selected", "false");
-          });
-          document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-          tab.classList.add("active");
-          tab.setAttribute("aria-selected", "true");
-          const panel = document.getElementById(tab.getAttribute("data-tab"));
-          if (panel) panel.classList.add("active");
+      const navTabs = Array.from(document.querySelectorAll(".nav-tab"));
+      function activateNavTab(tab) {
+        navTabs.forEach((t) => {
+          t.classList.remove("active");
+          t.setAttribute("aria-selected", "false");
+        });
+        document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+        tab.classList.add("active");
+        tab.setAttribute("aria-selected", "true");
+        const panel = document.getElementById(tab.getAttribute("data-tab"));
+        if (panel) panel.classList.add("active");
+      }
+
+      navTabs.forEach((tab, idx) => {
+        tab.addEventListener("click", () => activateNavTab(tab));
+        tab.addEventListener("keydown", (ev) => {
+          let nextIdx = -1;
+          if (ev.key === "ArrowRight") nextIdx = (idx + 1) % navTabs.length;
+          else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + navTabs.length) % navTabs.length;
+          else if (ev.key === "Home") nextIdx = 0;
+          else if (ev.key === "End") nextIdx = navTabs.length - 1;
+          if (nextIdx >= 0) {
+            ev.preventDefault();
+            navTabs[nextIdx].focus();
+            activateNavTab(navTabs[nextIdx]);
+          }
         });
       });
 
@@ -2550,13 +2608,40 @@ __DATALIST_OPTIONS_HTML__
       function flashButton(btnId, label, restoreLabel) {
         const btn = document.getElementById(btnId);
         if (!btn) return;
+        if (btn._flashTimer) clearTimeout(btn._flashTimer);
         btn.textContent = label;
-        setTimeout(() => { btn.textContent = restoreLabel; }, 1600);
+        btn._flashTimer = setTimeout(() => {
+          btn.textContent = restoreLabel;
+          btn._flashTimer = null;
+        }, 1600);
+      }
+
+      function fallbackCopyText(text, btnId, restoreLabel) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try {
+          ok = document.execCommand("copy");
+        } catch (_) {
+          ok = false;
+        }
+        document.body.removeChild(ta);
+        if (ok) flashButton(btnId, "Copied", restoreLabel);
       }
 
       function copyText(text, btnId, restoreLabel) {
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(() => flashButton(btnId, "Copied", restoreLabel));
+          navigator.clipboard.writeText(text)
+            .then(() => flashButton(btnId, "Copied", restoreLabel))
+            .catch(() => fallbackCopyText(text, btnId, restoreLabel));
+        } else {
+          fallbackCopyText(text, btnId, restoreLabel);
         }
       }
 
@@ -2584,11 +2669,13 @@ __DATALIST_OPTIONS_HTML__
       function downloadReportJson() {
         const blob = new Blob([JSON.stringify(STATE.report || {}, null, 2)], { type: "application/json" });
         const url = URL.createObjectURL(blob);
+        const rawStem = String(STATE.report.document_type || "consensus");
+        const safeStem = rawStem.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "consensus";
         const a = document.createElement("a");
         a.href = url;
-        a.download = `${STATE.report.document_type || "consensus"}_evaluation_report.json`;
+        a.download = `${safeStem}_evaluation_report.json`;
         a.click();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
 
       const exportBtn = document.getElementById("export-json-btn");
@@ -2720,6 +2807,8 @@ __DATALIST_OPTIONS_HTML__
           return;
         }
         if (resetPage) STATE.pdf.pageNum = 1;
+        const loadSeq = (STATE.pdf.loadSeq || 0) + 1;
+        STATE.pdf.loadSeq = loadSeq;
 
         try {
           if (typeof pdfjsLib !== "undefined") {
@@ -2732,13 +2821,23 @@ __DATALIST_OPTIONS_HTML__
               bytes[i] = binary.charCodeAt(i);
             }
             pdfjsLib.getDocument({ data: bytes }).promise.then((pdfDoc) => {
+              if (STATE.pdf.loadSeq !== loadSeq || String(STATE.mimeType || "").trim().toLowerCase() !== "application/pdf") {
+                try { pdfDoc.destroy(); } catch (_) {}
+                return;
+              }
+              const oldDoc = STATE.pdf.doc;
+              if (oldDoc && oldDoc !== pdfDoc) {
+                try { oldDoc.destroy(); } catch (_) {}
+              }
               STATE.pdf.loadedHash = hashKey;
               STATE.pdf.doc = pdfDoc;
               if (pdfEmbed) pdfEmbed.style.display = "none";
               if (pdfWrap) pdfWrap.style.display = "flex";
               renderPdfPage(STATE.pdf.pageNum);
             }).catch(() => {
-              showPdfEmbedFallback();
+              if (STATE.pdf.loadSeq === loadSeq) {
+                showPdfEmbedFallback();
+              }
             });
           } else {
             showPdfEmbedFallback();
@@ -2749,7 +2848,7 @@ __DATALIST_OPTIONS_HTML__
       }
 
       window.__onPdfJsReady = () => {
-        if (!(STATE.mimeType || "").startsWith("image/") && STATE.docB64) {
+        if (!isSafeImageMime(STATE.mimeType) && String(STATE.mimeType || "").trim().toLowerCase() === "application/pdf" && STATE.docB64) {
           refreshDocumentViewer(false);
         }
       };
@@ -2765,7 +2864,7 @@ __DATALIST_OPTIONS_HTML__
         }
       });
       document.getElementById("zoom-in")?.addEventListener("click", () => {
-        if ((STATE.mimeType || "").startsWith("image/")) {
+        if (isSafeImageMime(STATE.mimeType)) {
           STATE.image.scale = Math.min(3.0, +(STATE.image.scale + 0.2).toFixed(2));
           const img = document.getElementById("source-doc-image");
           if (img) img.style.transform = `scale(${STATE.image.scale})`;
@@ -2775,7 +2874,7 @@ __DATALIST_OPTIONS_HTML__
         }
       });
       document.getElementById("zoom-out")?.addEventListener("click", () => {
-        if ((STATE.mimeType || "").startsWith("image/")) {
+        if (isSafeImageMime(STATE.mimeType)) {
           STATE.image.scale = Math.max(0.4, +(STATE.image.scale - 0.2).toFixed(2));
           const img = document.getElementById("source-doc-image");
           if (img) img.style.transform = `scale(${STATE.image.scale})`;
@@ -2785,7 +2884,7 @@ __DATALIST_OPTIONS_HTML__
         }
       });
       document.getElementById("zoom-reset")?.addEventListener("click", () => {
-        if ((STATE.mimeType || "").startsWith("image/")) {
+        if (isSafeImageMime(STATE.mimeType)) {
           STATE.image.scale = 1.0;
           const img = document.getElementById("source-doc-image");
           if (img) img.style.transform = "scale(1)";
@@ -2894,7 +2993,7 @@ __DATALIST_OPTIONS_HTML__
 
         const judgeReports = STATE.report.judge_reports || [];
         const jid = `judge_${judgeIdx}`;
-        const jr = judgeReports.find((r) => r.judge_id === jid);
+        const jr = judgeReports.find((r) => r && r.judge_id === jid);
         const fe = findJudgeFieldEval(jr, fieldName);
         const c = (STATE.report.consensus_breakdown || {})[fieldName] || {};
 
@@ -2904,7 +3003,8 @@ __DATALIST_OPTIONS_HTML__
             ? ` | Proposed correction: ${JSON.stringify(fe.proposed_correction)}`
             : "";
           bodyEl.textContent = ` -- [${fe.verdict} | Syn:${fe.syntactic_check} | Gnd:${fe.grounding_check} | Mode:${fe.failure_mode}] ${fe.justification}${corr}`;
-          metaEl.textContent = jr.execution_time_seconds ? `${jr.execution_time_seconds.toFixed(2)}s | ${jr.model_name || ""}` : (jr.model_name || "");
+          const secsLabel = formatSeconds(jr.execution_time_seconds);
+          metaEl.textContent = secsLabel ? `${secsLabel} | ${jr.model_name || ""}` : (jr.model_name || "");
         } else if (jr?.error) {
           bodyEl.textContent = ` -- Quorum error: ${jr.error}`;
           metaEl.textContent = "Error";
@@ -2993,7 +3093,7 @@ __DATALIST_OPTIONS_HTML__
             const { fill, alpha: fillAlpha, textFill } = heatmapCellStyle(verdict, partial);
 
             cellsSvg += `
-              <g class="hm-cell" data-field="${escHtml(fn)}" data-judge="${j}" style="cursor:pointer;">
+              <g class="hm-cell" tabindex="0" role="button" aria-label="${escHtml(fn)} Judge ${j} ${escHtml(verdict)}" data-field="${escHtml(fn)}" data-judge="${j}" style="cursor:pointer;">
                 <rect x="${(x + 2).toFixed(1)}" y="${y + 2}" width="${Math.max(8, colW - 4).toFixed(1)}" height="${rowH - 4}" rx="3" fill="${fill}" fill-opacity="${fillAlpha}" stroke="${tok.border}" stroke-width="0.75" />
                 <text x="${(x + colW / 2).toFixed(1)}" y="${y + 14}" text-anchor="middle" fill="${textFill}" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600">${glyph}</text>
               </g>
@@ -3024,8 +3124,13 @@ __DATALIST_OPTIONS_HTML__
         `;
 
         container.querySelectorAll(".hm-cell").forEach((el) => {
-          el.addEventListener("click", () => {
-            inspectJudgeCell(el.getAttribute("data-field"), Number(el.getAttribute("data-judge")));
+          const activate = () => inspectJudgeCell(el.getAttribute("data-field"), Number(el.getAttribute("data-judge")));
+          el.addEventListener("click", activate);
+          el.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              activate();
+            }
           });
         });
       }
@@ -3060,7 +3165,7 @@ __DATALIST_OPTIONS_HTML__
                 if (fe && String(fe.verdict || "").trim().toUpperCase() === "PASS") passes++;
               });
             } else {
-              passes = jr.evaluations.filter((e) => String(e.verdict).trim().toUpperCase() === "PASS").length;
+              passes = jr.evaluations.filter((e) => e && String(e.verdict || "").trim().toUpperCase() === "PASS").length;
             }
           }
           const denom = fields.length > 0 ? fields.length : (jr?.evaluations?.length || 0);
@@ -3249,6 +3354,7 @@ __DATALIST_OPTIONS_HTML__
             : (topY + 18) + ((j - 1) / (numJudges - 1)) * (spanY - 36);
           const jr = judgeById.get(`judge_${j}`);
           const hasErr = Boolean(jr?.error);
+          const secsLabel = jr ? formatSeconds(jr.execution_time_seconds) : "";
           nodes.push({
             id: `jdg:${j}`,
             label: `Judge #${j}`,
@@ -3258,7 +3364,7 @@ __DATALIST_OPTIONS_HTML__
             r: 7.5,
             color: hasErr ? PALETTE.rose : PALETTE.indigo,
             detail: jr
-              ? `Judge #${j} (${jr.model_name || "LLM"}) | ${jr.execution_time_seconds ? jr.execution_time_seconds.toFixed(2) + "s" : "active"}`
+              ? `Judge #${j} (${jr.model_name || "LLM"}) | ${secsLabel || "active"}`
               : `Judge #${j} | Parallel verification worker`
           });
         }
@@ -3343,6 +3449,28 @@ __DATALIST_OPTIONS_HTML__
         );
       }
 
+      function updateNodeMapHover() {
+        const svg = document.getElementById("relationship-node-svg");
+        if (!svg) return;
+        const hoveredId = STATE.nodeMap.hoveredId;
+        svg.querySelectorAll(".nm-edge").forEach((pathEl) => {
+          const src = pathEl.getAttribute("data-src");
+          const tgt = pathEl.getAttribute("data-tgt");
+          const connected = !hoveredId || src === hoveredId || tgt === hoveredId;
+          const opacity = hoveredId ? (connected ? "0.68" : "0.07") : "0.24";
+          const width = hoveredId && connected ? "1.6" : "1.0";
+          pathEl.setAttribute("stroke-opacity", opacity);
+          pathEl.setAttribute("stroke-width", width);
+        });
+        svg.querySelectorAll(".nm-node").forEach((g) => {
+          const id = g.getAttribute("data-node-id");
+          const circle = g.querySelector("circle");
+          if (!circle) return;
+          const baseR = Number(circle.getAttribute("data-base-r") || 6);
+          circle.setAttribute("r", String(hoveredId === id ? baseR + 2.5 : baseR));
+        });
+      }
+
       function renderRelationshipNodeMap() {
         const svg = document.getElementById("relationship-node-svg");
         if (!svg) return;
@@ -3366,7 +3494,7 @@ __DATALIST_OPTIONS_HTML__
           if (hoveredId) opacity = connected ? "0.68" : "0.07";
           const width = hoveredId && connected ? "1.6" : "1.0";
           const mx = (e.source.x + e.target.x) / 2;
-          return `<path d="M ${e.source.x} ${e.source.y} C ${mx} ${e.source.y}, ${mx} ${e.target.y}, ${e.target.x} ${e.target.y}" fill="none" stroke="${e.color}" stroke-opacity="${opacity}" stroke-width="${width}" />`;
+          return `<path class="nm-edge" data-src="${escHtml(e.source.id)}" data-tgt="${escHtml(e.target.id)}" d="M ${e.source.x} ${e.source.y} C ${mx} ${e.source.y}, ${mx} ${e.target.y}, ${e.target.x} ${e.target.y}" fill="none" stroke="${e.color}" stroke-opacity="${opacity}" stroke-width="${width}" />`;
         }).join("");
 
         const nodesSvg = nodes.map((n) => {
@@ -3376,7 +3504,7 @@ __DATALIST_OPTIONS_HTML__
           const ty = (n.col === 1 || n.col === 2) ? n.y - 10 : n.y + 3;
           return `
             <g class="nm-node" data-node-id="${escHtml(n.id)}" style="cursor:pointer;">
-              <circle cx="${n.x}" cy="${n.y}" r="${isHovered ? n.r + 2.5 : n.r}" fill="${n.color}" stroke="${tok.surface}" stroke-width="1.5" />
+              <circle cx="${n.x}" cy="${n.y}" data-base-r="${n.r}" r="${isHovered ? n.r + 2.5 : n.r}" fill="${n.color}" stroke="${tok.surface}" stroke-width="1.5" />
               <text x="${tx}" y="${ty}" text-anchor="${anchor}" fill="${tok.textPrimary}" font-family="IBM Plex Mono, monospace" font-size="8.8">${escHtml(n.label)}</text>
             </g>
           `;
@@ -3397,12 +3525,12 @@ __DATALIST_OPTIONS_HTML__
             STATE.nodeMap.hoveredId = id;
             const found = STATE.nodeMap.nodes.find((n) => n.id === id);
             if (hud && found) hud.textContent = found.detail;
-            renderRelationshipNodeMap();
+            updateNodeMapHover();
           });
           g.addEventListener("mouseleave", () => {
             STATE.nodeMap.hoveredId = null;
             if (hud) hud.textContent = "Drag to pan | Scroll to zoom | Hover node to trace provenance edges";
-            renderRelationshipNodeMap();
+            updateNodeMapHover();
           });
         });
       }
@@ -3451,9 +3579,9 @@ __DATALIST_OPTIONS_HTML__
 
       function inferRubricPathHint() {
         if (STATE.rubricPathHint) return STATE.rubricPathHint;
-        const docHint = STATE.docPathHint || "";
+        const docHint = String(STATE.docPathHint || "").replace(/\\/g, "/");
         if (docHint.startsWith("samples/")) {
-          const base = docHint.split("/").pop().replace(/\.(pdf|jpg|jpeg|png|webp|heic)$/i, "");
+          const base = docHint.split("/").pop().replace(/\.(pdf|jpg|jpeg|png|webp|heic|heif|gif|tif|tiff|bmp)$/i, "");
           const cleanStem = base.replace(/_(scanned|degraded)$/i, "");
           return `samples/rubric_spec_${cleanStem}.json`;
         }
@@ -3518,8 +3646,13 @@ __DATALIST_OPTIONS_HTML__
 
       function bindJudgeMatrixRowClicks() {
         document.querySelectorAll(".judge-verdict-cell").forEach((cell) => {
-          cell.addEventListener("click", () => {
-            inspectJudgeCell(cell.getAttribute("data-field"), Number(cell.getAttribute("data-judge")));
+          const activate = () => inspectJudgeCell(cell.getAttribute("data-field"), Number(cell.getAttribute("data-judge")));
+          cell.addEventListener("click", activate);
+          cell.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              activate();
+            }
           });
         });
       }
@@ -3558,7 +3691,8 @@ __DATALIST_OPTIONS_HTML__
           if (el) el.textContent = String(val);
         };
 
-        document.title = `${docType} -- Multi-Agent Consensus Evaluation Dashboard`;
+        const isImgMode = isSafeImageMime(STATE.mimeType);
+        document.title = `${docType} -- ${isImgMode ? "Multi-Agent Image Extraction & Consensus Evaluator" : "Multi-Agent PDF Extraction & Consensus Evaluator"}`;
         setTxt("brand-doc-subtitle", `${docType} | Rubric v${rubricVer}`);
         setTxt("meta-doc-type", docType);
         setTxt("meta-extractor", `${extractorModel} (budget:0)`);
@@ -3573,12 +3707,14 @@ __DATALIST_OPTIONS_HTML__
         setTxt("kpi-rejected", rejectedFields);
 
         setTxt("diag-extractor-model", extractorModel);
-        setTxt("diag-modality", (STATE.mimeType || "").startsWith("image/")
-          ? `Multimodal Inline Image (${STATE.mimeType})`
-          : `Multimodal Inline PDF (${STATE.mimeType || "application/pdf"})`);
+        const displayMime = String(STATE.mimeType || "").trim().toLowerCase() || "application/pdf";
+        setTxt("diag-modality", isImgMode
+          ? `Multimodal Inline Image (${displayMime})`
+          : `Multimodal Inline PDF (${displayMime === "application/pdf" ? displayMime : "application/octet-stream"})`);
         setTxt("diag-field-count", `${totalFields} attributes`);
         setTxt("heatmap-quorum-label", `${succJudges}/${reqJudges}x ${judgeModel}`);
         setTxt("judge-budget-label", `Thinking: ${thinkingBudget} tok`);
+        setTxt("consensus-quorum-label", `k / ${reqJudges} passes`);
         setTxt("accepted-payload-count", `${acceptedFields} fields auto-accepted`);
 
         if (!userEditedModels) {
@@ -3718,7 +3854,9 @@ __DATALIST_OPTIONS_HTML__
                     verdict = String(fe.verdict || "FAIL").trim().toUpperCase();
                     const s = String(fe.syntactic_check || "FAIL").trim().toUpperCase();
                     const g = String(fe.grounding_check || "FAIL").trim().toUpperCase();
-                    sub = `S:${s[0]} G:${g[0]}`;
+                    sub = (s === "PASS" || s === "FAIL") && (g === "PASS" || g === "FAIL")
+                      ? `S:${s[0]} G:${g[0]}`
+                      : String(fe.failure_mode || "NONE");
                     if (!note && fe.justification) note = fe.justification;
                     if (verdict !== "PASS" && fe.justification) note = `[${jid}] ${fe.justification}`;
                   } else if (jr?.error) {
@@ -3733,7 +3871,7 @@ __DATALIST_OPTIONS_HTML__
                     note = "No individual judge report recorded.";
                   }
                   const cls = statusPillClass(verdict === "ERR" ? "FAIL" : verdict);
-                  return `<td class="mono-cell judge-verdict-cell" data-field="${escHtml(fn)}" data-judge="${j}"><span class="status-pill ${cls}">${escHtml(verdict)}</span><span class="verdict-sub">${escHtml(sub)}</span></td>`;
+                  return `<td class="mono-cell judge-verdict-cell" tabindex="0" role="button" data-field="${escHtml(fn)}" data-judge="${j}"><span class="status-pill ${cls}">${escHtml(verdict)}</span><span class="verdict-sub">${escHtml(sub)}</span></td>`;
                 }).join("");
                 return `<tr class="judge-matrix-row" data-field="${escHtml(fn)}"><td class="mono-key">${escHtml(fn)}</td>${jCells}<td class="mono-cell">${escHtml(c.agreement_ratio || "")}</td><td class="note-cell">${escHtml(note)}</td></tr>`;
               }).join("");
@@ -3804,13 +3942,13 @@ __DATALIST_OPTIONS_HTML__
 
       /* Public API for Incremental Updates & SSE without Resetting Viewport/Scroll/Camera */
       window.updateDashboardState = function updateDashboardState(patch) {
-        if (!patch || typeof patch !== "object") return;
+        if (!isPlainObject(patch)) return;
         let docChanged = false;
 
-        if (patch.report && typeof patch.report === "object") {
+        if (isPlainObject(patch.report)) {
           STATE.report = patch.mergeReport ? { ...STATE.report, ...patch.report } : { ...patch.report };
         }
-        if (patch.rubric && typeof patch.rubric === "object") {
+        if (isPlainObject(patch.rubric)) {
           STATE.rubric = patch.rubric;
         }
         if (Array.isArray(patch.availableModels) || Array.isArray(patch.available_models)) {
@@ -3869,8 +4007,12 @@ __DATALIST_OPTIONS_HTML__
         const reader = new FileReader();
         reader.onload = () => {
           try {
-            const parsed = JSON.parse(String(reader.result || "{}"));
-            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+            const rawText = String(reader.result || "{}").replace(/^\uFEFF/, "");
+            const parsed = JSON.parse(rawText);
+            if (!isPlainObject(parsed)) {
+              if (statusInd) statusInd.textContent = `Invalid JSON object: ${file.name}`;
+              return;
+            }
 
             if (Array.isArray(parsed.extraction_criteria)) {
               window.updateDashboardState({ rubric: parsed, rubricFilename: file.name });
@@ -3906,6 +4048,7 @@ __DATALIST_OPTIONS_HTML__
             if (statusInd) statusInd.textContent = `Loaded Candidate JSON: ${file.name}`;
           } catch (err) {
             console.warn("Failed to parse JSON file:", err);
+            if (statusInd) statusInd.textContent = `Failed to parse JSON: ${file.name}`;
           }
         };
         reader.readAsText(file);
@@ -3977,7 +4120,9 @@ __DATALIST_OPTIONS_HTML__
             fetch(safeReportUrl)
               .then((r) => (r.ok ? r.json() : null))
               .then((data) => {
-                if (data) window.updateDashboardState(data.report ? data : { report: data });
+                if (isPlainObject(data)) {
+                  window.updateDashboardState(isPlainObject(data.report) ? data : { report: data });
+                }
               })
               .catch(() => {});
           } else {
@@ -4003,7 +4148,9 @@ __DATALIST_OPTIONS_HTML__
             source.onmessage = (ev) => {
               try {
                 const payload = JSON.parse(ev.data);
-                window.updateDashboardState(payload.report ? payload : { report: payload });
+                if (isPlainObject(payload)) {
+                  window.updateDashboardState(isPlainObject(payload.report) ? payload : { report: payload });
+                }
               } catch (_) {}
             };
             source.onerror = () => {
