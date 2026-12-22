@@ -45,21 +45,19 @@ class Stage1Extractor:
         """Constructs strict multimodal extraction prompt and schema instructions."""
         schema_fields = []
         for c in rubric.extraction_criteria:
-            subfields_info = ""
-            if c.syntactic_rules.expected_subfields:
-                subfields_info = f" with subfields {c.syntactic_rules.expected_subfields}"
-            regex_info = ""
-            if c.syntactic_rules.format_regex:
-                regex_info = f" conforming to regex /{c.syntactic_rules.format_regex}/"
-            enum_info = ""
-            if c.syntactic_rules.enum_values:
-                enum_info = f" allowed values {c.syntactic_rules.enum_values}"
-            range_info = ""
-            if c.syntactic_rules.value_range:
-                range_info = f" in range {c.syntactic_rules.value_range}"
+            syn = c.syntactic_rules
+            clauses = [f"type: {syn.type}"]
+            if syn.expected_subfields:
+                clauses.append(f"with subfields {syn.expected_subfields}")
+            if syn.format_regex:
+                clauses.append(f"conforming to regex /{syn.format_regex}/")
+            if syn.enum_values:
+                clauses.append(f"allowed values {syn.enum_values}")
+            if syn.value_range:
+                clauses.append(f"in range {syn.value_range}")
 
             field_desc = (
-                f"- '{c.field_name}' (type: {c.syntactic_rules.type}{subfields_info}{regex_info}{enum_info}{range_info}): "
+                f"- '{c.field_name}' ({' '.join(clauses)}): "
                 f"Extract from '{c.semantic_grounding_rules.source_section}'. "
                 f"Criteria: {c.semantic_grounding_rules.verification_criteria}"
             )
@@ -163,6 +161,36 @@ class Stage1Extractor:
                 chars.append(str(ch))
         return "".join(chars)
 
+    def _extract_comb_field(
+        self,
+        full_img: Any,
+        field_name: str,
+        bbox: Tuple[float, float, float, float],
+    ) -> Optional[str]:
+        try:
+            crop_bytes = prepare_crop_payload(full_img, bbox)
+            crop_b64 = base64.b64encode(crop_bytes).decode("utf-8")
+            crop_sys, crop_prompt = self.build_cropped_comb_prompt(field_name)
+
+            logger.info(
+                "Primary Extraction: Running high-res comb crop extraction on field '%s'",
+                field_name,
+            )
+            crop_result = self.client.generate_content(
+                model=self.model,
+                system_instruction=crop_sys,
+                prompt=crop_prompt,
+                document_b64=crop_b64,
+                mime_type="image/png",
+                thinking_budget=0,
+                temperature=self.temperature,
+                response_json=True,
+            )
+            return self._parse_comb_crop_text(crop_result) or None
+        except Exception as e:
+            logger.warning("Comb crop extraction failed for '%s': %s", field_name, e)
+            return None
+
     def extract(
         self,
         document_path: Optional[str] = None,
@@ -211,30 +239,9 @@ class Stage1Extractor:
             return candidate
 
         for field_name, bbox in comb_fields:
-            try:
-                crop_bytes = prepare_crop_payload(full_img, bbox)
-                crop_b64 = base64.b64encode(crop_bytes).decode("utf-8")
-                crop_sys, crop_prompt = self.build_cropped_comb_prompt(field_name)
-
-                logger.info(
-                    "Primary Extraction: Running high-res comb crop extraction on field '%s'",
-                    field_name,
-                )
-                crop_result = self.client.generate_content(
-                    model=self.model,
-                    system_instruction=crop_sys,
-                    prompt=crop_prompt,
-                    document_b64=crop_b64,
-                    mime_type="image/png",
-                    thinking_budget=0,
-                    temperature=self.temperature,
-                    response_json=True,
-                )
-                ext_text = self._parse_comb_crop_text(crop_result)
-                if ext_text:
-                    candidate[field_name] = ext_text
-            except Exception as e:
-                logger.warning("Comb crop extraction failed for '%s': %s", field_name, e)
+            ext_text = self._extract_comb_field(full_img, field_name, bbox)
+            if ext_text:
+                candidate[field_name] = ext_text
 
         return candidate
 

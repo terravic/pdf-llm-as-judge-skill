@@ -31,6 +31,42 @@ def _expect_optional(
     return val
 
 
+def _expect_dict(data: Dict[str, Any], key: str) -> Dict[str, Any]:
+    val = data.get(key)
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise ValueError(f"Expected dict or null for '{key}', got {type(val).__name__}")
+    return val
+
+
+def _expect_list(data: Dict[str, Any], key: str) -> List[Any]:
+    val = data.get(key)
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise ValueError(f"Expected list or null for '{key}', got {type(val).__name__}")
+    return val
+
+
+def _expect_optional_bool(data: Dict[str, Any], key: str) -> Optional[bool]:
+    val = data.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, bool):
+        raise ValueError(f"Expected bool or null for '{key}', got {type(val).__name__}")
+    return val
+
+
+def _expect_optional_int(data: Dict[str, Any], key: str) -> Optional[int]:
+    val = data.get(key)
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Expected int or null for '{key}', got {type(val).__name__}")
+    return val
+
+
 class CheckResult(str, Enum):
     PASS = "PASS"
     FAIL = "FAIL"
@@ -101,6 +137,38 @@ class SyntacticRule:
             "value_range": self.value_range,
         }
 
+    @classmethod
+    def from_dict(
+        cls,
+        data: Dict[str, Any],
+        *,
+        field_type: Optional[str] = None,
+        bounding_box: Optional[Tuple[float, float, float, float]] = None,
+    ) -> SyntacticRule:
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected dict for SyntacticRule, got {type(data).__name__}")
+        required_val = _expect_optional_bool(data, "required")
+        resolved_field_type = (
+            field_type if field_type is not None else _expect_optional(data, "field_type", str)
+        )
+        resolved_bbox = (
+            bounding_box
+            if bounding_box is not None
+            else _parse_bounding_box(data.get("bounding_box"))
+        )
+        return cls(
+            required=True if required_val is None else required_val,
+            type=str(data.get("type") or "string"),
+            min_tokens=_expect_optional_int(data, "min_tokens"),
+            format_regex=data.get("format_regex"),
+            masking_allowed=_expect_optional_bool(data, "masking_allowed"),
+            expected_subfields=_expect_optional(data, "expected_subfields", list),
+            enum_values=_expect_optional(data, "enum_values", list),
+            value_range=_expect_optional(data, "value_range", dict),
+            field_type=resolved_field_type,
+            bounding_box=resolved_bbox,
+        )
+
 
 def _parse_bounding_box(raw: Any) -> Optional[Tuple[float, float, float, float]]:
     if raw is None:
@@ -140,6 +208,18 @@ class SemanticGroundingRule:
             "failure_modes": self.failure_modes,
         }
 
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> SemanticGroundingRule:
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"Expected dict for SemanticGroundingRule, got {type(data).__name__}"
+            )
+        return cls(
+            source_section=str(data.get("source_section") or ""),
+            verification_criteria=str(data.get("verification_criteria") or ""),
+            failure_modes=_expect_list(data, "failure_modes"),
+        )
+
 
 @dataclass
 class FieldExtractionCriteria:
@@ -171,19 +251,14 @@ class FieldExtractionCriteria:
         if not isinstance(field_name, str) or not field_name.strip():
             raise ValueError("FieldExtractionCriteria requires a non-empty string 'field_name'")
 
-        syn_raw = _expect_optional(data, "syntactic_rules", dict, default={})
-        sem_raw = _expect_optional(data, "semantic_grounding_rules", dict, default={})
-        assert syn_raw is not None and sem_raw is not None
+        syn_raw = _expect_dict(data, "syntactic_rules")
+        sem_raw = _expect_dict(data, "semantic_grounding_rules")
 
-        field_type = (
-            data.get("field_type")
-            if data.get("field_type") is not None
-            else syn_raw.get("field_type")
+        field_type = _expect_optional(
+            data if data.get("field_type") is not None else syn_raw,
+            "field_type",
+            str,
         )
-        if field_type is not None and not isinstance(field_type, str):
-            raise ValueError(
-                f"Expected str or null for 'field_type', got {type(field_type).__name__}"
-            )
         bbox_raw = (
             data.get("bounding_box")
             if data.get("bounding_box") is not None
@@ -191,57 +266,12 @@ class FieldExtractionCriteria:
         )
         bbox = _parse_bounding_box(bbox_raw)
 
-        required_raw = syn_raw.get("required")
-        if required_raw is None:
-            required_val = True
-        elif isinstance(required_raw, bool):
-            required_val = required_raw
-        else:
-            raise ValueError(
-                f"Expected bool or null for 'required', got {type(required_raw).__name__}"
-            )
-
-        masking_raw = syn_raw.get("masking_allowed")
-        if masking_raw is not None and not isinstance(masking_raw, bool):
-            raise ValueError(
-                f"Expected bool or null for 'masking_allowed', got {type(masking_raw).__name__}"
-            )
-
-        min_tokens_raw = syn_raw.get("min_tokens")
-        if min_tokens_raw is not None and (
-            isinstance(min_tokens_raw, bool) or not isinstance(min_tokens_raw, int)
-        ):
-            raise ValueError(
-                f"Expected int or null for 'min_tokens', got {type(min_tokens_raw).__name__}"
-            )
-
-        expected_subfields = _expect_optional(syn_raw, "expected_subfields", list)
-        enum_values = _expect_optional(syn_raw, "enum_values", list)
-        value_range = _expect_optional(syn_raw, "value_range", dict)
-        failure_modes = _expect_optional(sem_raw, "failure_modes", list, default=[])
-        assert failure_modes is not None
-
-        syn = SyntacticRule(
-            required=required_val,
-            type=str(syn_raw.get("type") or "string"),
-            min_tokens=min_tokens_raw,
-            format_regex=syn_raw.get("format_regex"),
-            masking_allowed=masking_raw,
-            expected_subfields=expected_subfields,
-            enum_values=enum_values,
-            value_range=value_range,
-            field_type=field_type,
-            bounding_box=bbox,
-        )
-        sem = SemanticGroundingRule(
-            source_section=str(sem_raw.get("source_section") or ""),
-            verification_criteria=str(sem_raw.get("verification_criteria") or ""),
-            failure_modes=failure_modes,
-        )
         return cls(
             field_name=field_name,
-            syntactic_rules=syn,
-            semantic_grounding_rules=sem,
+            syntactic_rules=SyntacticRule.from_dict(
+                syn_raw, field_type=field_type, bounding_box=bbox
+            ),
+            semantic_grounding_rules=SemanticGroundingRule.from_dict(sem_raw),
             field_type=field_type,
             bounding_box=bbox,
         )
@@ -257,8 +287,7 @@ class RubricSpec:
     def from_dict(cls, data: Dict[str, Any]) -> RubricSpec:
         if not isinstance(data, dict):
             raise ValueError(f"Expected dict for RubricSpec, got {type(data).__name__}")
-        raw_criteria = _expect_optional(data, "extraction_criteria", list, default=[])
-        assert raw_criteria is not None
+        raw_criteria = _expect_list(data, "extraction_criteria")
         criteria = [FieldExtractionCriteria.from_dict(item) for item in raw_criteria]
         version_raw = data.get("rubric_version")
         doc_type_raw = data.get("document_type")

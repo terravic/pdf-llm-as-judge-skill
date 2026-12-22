@@ -29,6 +29,9 @@ from pdf_consensus_evaluator.models import (
 
 logger = logging.getLogger("pdf_consensus_evaluator.stage2")
 
+_AUDIT_VERDICT_OVERTURNED = "OVERTURNED"
+_AUDIT_VERDICT_CONFIRMED = "CONFIRMED"
+
 
 class Stage2JudgePanel:
     """Orchestrates parallel LLM judges with reasoning/thinking enabled."""
@@ -195,29 +198,25 @@ class Stage2JudgePanel:
             logger.warning("Judge Panel: failed to load image for comb crop audit: %s", exc)
             return {}
 
-        auto_rois: Optional[List[Tuple[float, float, float, float]]] = None
-        auto_roi_idx = 0
+        auto_rois: List[Tuple[float, float, float, float]] = []
+        if any(cf.resolved_bounding_box is None for cf in comb_fields):
+            try:
+                auto_rois = await asyncio.to_thread(auto_detect_comb_rois, full_img)
+            except Exception:
+                auto_rois = []
+        auto_roi_iter = iter(auto_rois)
         crops: Dict[str, str] = {}
 
         for cf in comb_fields:
-            bbox = cf.resolved_bounding_box
-            if not bbox:
-                if auto_rois is None:
-                    try:
-                        auto_rois = await asyncio.to_thread(auto_detect_comb_rois, full_img)
-                    except Exception:
-                        auto_rois = []
-                if auto_roi_idx < len(auto_rois):
-                    bbox = auto_rois[auto_roi_idx]
-                    auto_roi_idx += 1
-                else:
-                    logger.warning(
-                        "Judge Panel: skipping comb crop audit for '%s' "
-                        "(no unique auto-detected comb ROI available; detected=%d).",
-                        cf.field_name,
-                        len(auto_rois),
-                    )
-                    continue
+            bbox = cf.resolved_bounding_box or next(auto_roi_iter, None)
+            if bbox is None:
+                logger.warning(
+                    "Judge Panel: skipping comb crop audit for '%s' "
+                    "(no unique auto-detected comb ROI available; detected=%d).",
+                    cf.field_name,
+                    len(auto_rois),
+                )
+                continue
 
             if candidate_extraction.get(cf.field_name) is None:
                 continue
@@ -246,7 +245,7 @@ class Stage2JudgePanel:
 
         matching_evals = [e for e in evaluations if e.field_name == field_name]
 
-        if audit_verdict == "OVERTURNED":
+        if audit_verdict == _AUDIT_VERDICT_OVERTURNED:
             if not matching_evals:
                 created = JudgeEvaluation(
                     field_name=field_name,
@@ -271,19 +270,21 @@ class Stage2JudgePanel:
                 matching_eval.proposed_correction = final_text
             return
 
-        if audit_verdict == "CONFIRMED" and matching_evals:
-            for matching_eval in matching_evals:
-                if matching_eval.failure_mode == FailureMode.TEMPLATE_INK_CONFLATION.value:
-                    matching_eval.grounding_check = CheckResult.PASS
-                    if matching_eval.syntactic_check == CheckResult.PASS:
-                        matching_eval.verdict = CheckResult.PASS
-                        matching_eval.failure_mode = FailureMode.NONE.value
-                    else:
-                        matching_eval.verdict = CheckResult.FAIL
-                        matching_eval.failure_mode = FailureMode.FORMAT_MISMATCH.value
-                    matching_eval.proposed_correction = None
-                if forensic_notes and not matching_eval.justification:
-                    matching_eval.justification = forensic_notes
+        if audit_verdict != _AUDIT_VERDICT_CONFIRMED or not matching_evals:
+            return
+
+        for matching_eval in matching_evals:
+            if matching_eval.failure_mode == FailureMode.TEMPLATE_INK_CONFLATION.value:
+                matching_eval.grounding_check = CheckResult.PASS
+                if matching_eval.syntactic_check == CheckResult.PASS:
+                    matching_eval.verdict = CheckResult.PASS
+                    matching_eval.failure_mode = FailureMode.NONE.value
+                else:
+                    matching_eval.verdict = CheckResult.FAIL
+                    matching_eval.failure_mode = FailureMode.FORMAT_MISMATCH.value
+                matching_eval.proposed_correction = None
+            if forensic_notes and not matching_eval.justification:
+                matching_eval.justification = forensic_notes
 
     async def _audit_comb_fields_async(
         self,

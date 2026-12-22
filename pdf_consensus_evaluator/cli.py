@@ -8,9 +8,9 @@ import logging
 import math
 import os
 import sys
-import tempfile
 from typing import Any, Dict, Optional
 
+from pdf_consensus_evaluator.dashboard_generator import _write_text_atomic
 from pdf_consensus_evaluator.gemini_client import GeminiClient
 
 from pdf_consensus_evaluator.models import (
@@ -205,21 +205,7 @@ def write_report_and_dashboard(
 
     if args.output:
         try:
-            out_abs = os.path.abspath(args.output)
-            output_dir = os.path.dirname(out_abs)
-            if output_dir:
-                os.makedirs(output_dir, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(prefix=".report_", suffix=".tmp", dir=output_dir)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(json_output)
-                os.replace(tmp_path, out_abs)
-            except BaseException:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                raise
+            _write_text_atomic(args.output, json_output, prefix=".report_")
             logger.info("Report successfully saved to: %s", args.output)
         except Exception as e:
             logger.error("Failed to write output report: %s", e)

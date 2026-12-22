@@ -778,7 +778,7 @@
       margin-top: 0.15rem;
     }
 
-    /* Visualization Viewports (Charts, Heatmaps, 3D Structural Diagram, SVG Node Map) */
+    /* Visualization Viewports (2D Charts, Heatmaps, SVG Node Map) */
     .viz-stage {
       position: relative;
       width: 100%;
@@ -2581,7 +2581,7 @@
         }
       };
 
-      /* Mutable Application State (Preserves Viewport, Camera, Filters & Scroll) */
+      /* Mutable Application State (Preserves Viewport, Pan/Zoom, Filters & Scroll) */
       const STATE = {
         report: INITIAL_BUNDLE.report || {},
         rubric: INITIAL_BUNDLE.rubric || {},
@@ -2767,7 +2767,7 @@
         return STATE.hostSystemTheme || "light";
       }
 
-      function applyThemeMode(mode, persist = true) {
+      function applyThemeMode(mode, { persist = true } = {}) {
         const validMode = (mode === "light" || mode === "dark" || mode === "system") ? mode : "system";
         STATE.themeMode = validMode;
         STATE.resolvedTheme = validMode === "system" ? resolveSystemTheme() : validMode;
@@ -2810,14 +2810,14 @@
         const btn = document.getElementById(id);
         if (btn) {
           btn.addEventListener("click", () => {
-            applyThemeMode(btn.getAttribute("data-theme-mode"), true);
+            applyThemeMode(btn.getAttribute("data-theme-mode"), { persist: true });
           });
         }
       });
 
       const onOsThemeChange = () => {
         if (STATE.themeMode === "system") {
-          applyThemeMode("system", false);
+          applyThemeMode("system", { persist: false });
         }
       };
       [darkMql, lightMql].forEach((mql) => {
@@ -2968,7 +2968,14 @@
       /* =========================================================================
        * 4. MULTIMODAL DOCUMENT VIEWER (PDF.js + Image Zoom/Pan)
        * ========================================================================= */
-      function renderPdfPage(pageNumber) {
+      async function cancelActivePdfRender() {
+        const task = STATE.pdf.renderTask;
+        if (!task) return;
+        try { task.cancel(); } catch (_) {}
+        try { await task.promise; } catch (_) {}
+      }
+
+      async function renderPdfPage(pageNumber) {
         const pdfFrame = document.getElementById("pdf-render-frame");
         const pageDisplay = document.getElementById("page-num-display");
         if (!STATE.pdf.doc || !pdfFrame) return;
@@ -2978,36 +2985,31 @@
         const seq = (STATE.pdf.renderSeq || 0) + 1;
         STATE.pdf.renderSeq = seq;
 
-        const prevPromise = STATE.pdf.renderTask
-          ? (() => {
-              try { STATE.pdf.renderTask.cancel(); } catch (_) {}
-              return STATE.pdf.renderTask.promise.catch(() => {});
-            })()
-          : Promise.resolve();
+        await cancelActivePdfRender();
+        if (STATE.pdf.renderSeq !== seq || !STATE.pdf.doc) return;
 
-        prevPromise.then(() => {
-          if (STATE.pdf.renderSeq !== seq || !STATE.pdf.doc) return;
-          return STATE.pdf.doc.getPage(clamped).then((page) => {
-            if (STATE.pdf.renderSeq !== seq) return;
-            const ctx = pdfFrame.getContext("2d");
-            const viewport = page.getViewport({ scale: STATE.pdf.scale });
-            pdfFrame.width = viewport.width;
-            pdfFrame.height = viewport.height;
-            const task = page.render({ canvasContext: ctx, viewport });
-            STATE.pdf.renderTask = task;
-            return task.promise.then(() => {
-              if (STATE.pdf.renderTask === task) STATE.pdf.renderTask = null;
-              if (pageDisplay && STATE.pdf.doc) {
-                pageDisplay.textContent = `Page ${clamped} / ${STATE.pdf.doc.numPages}`;
-              }
-            }).catch((err) => {
-              if (STATE.pdf.renderTask === task) STATE.pdf.renderTask = null;
-              if (err && err.name === "RenderingCancelledException") return;
-            });
-          });
-        }).catch(() => {
-          showPdfEmbedFallback();
-        });
+        let task = null;
+        try {
+          const page = await STATE.pdf.doc.getPage(clamped);
+          if (STATE.pdf.renderSeq !== seq) return;
+          const ctx = pdfFrame.getContext("2d");
+          const viewport = page.getViewport({ scale: STATE.pdf.scale });
+          pdfFrame.width = viewport.width;
+          pdfFrame.height = viewport.height;
+          task = page.render({ canvasContext: ctx, viewport });
+          STATE.pdf.renderTask = task;
+          await task.promise;
+          if (STATE.pdf.renderTask === task) STATE.pdf.renderTask = null;
+          if (pageDisplay && STATE.pdf.doc) {
+            pageDisplay.textContent = `Page ${clamped} / ${STATE.pdf.doc.numPages}`;
+          }
+        } catch (err) {
+          if (task && STATE.pdf.renderTask === task) STATE.pdf.renderTask = null;
+          if (err && err.name === "RenderingCancelledException") return;
+          if (!task) {
+            showPdfEmbedFallback();
+          }
+        }
       }
 
       function showPdfEmbedFallback() {
@@ -3020,16 +3022,61 @@
         }
       }
 
-      function refreshDocumentViewer(resetPage = false) {
+      function setViewerMode(mode) {
+        const setDisplay = (id, display) => {
+          const el = document.getElementById(id);
+          if (el) el.style.display = display;
+        };
+        setDisplay("pdf-page-controls", mode === "pdf" ? "inline-flex" : "none");
+        setDisplay("pdf-stage-wrapper", mode === "pdf" ? "flex" : "none");
+        setDisplay("pdf-embed-frame", "none");
+        setDisplay("image-wrapper", mode === "image" ? "flex" : "none");
+        setDisplay("empty-doc-notice", mode === "empty" ? "flex" : "none");
+      }
+
+      async function loadPdfDocument(hashKey) {
+        const loadSeq = (STATE.pdf.loadSeq || 0) + 1;
+        STATE.pdf.loadSeq = loadSeq;
+
+        if (typeof pdfjsLib === "undefined") {
+          showPdfEmbedFallback();
+          return;
+        }
+
+        try {
+          if (pdfjsLib.GlobalWorkerOptions && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
+            pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+          }
+          const binary = atob(STATE.docB64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          const pdfDoc = await pdfjsLib.getDocument({ data: bytes }).promise;
+          if (STATE.pdf.loadSeq !== loadSeq || String(STATE.mimeType || "").trim().toLowerCase() !== "application/pdf") {
+            try { pdfDoc.destroy(); } catch (_) {}
+            return;
+          }
+          const oldDoc = STATE.pdf.doc;
+          if (oldDoc && oldDoc !== pdfDoc) {
+            try { oldDoc.destroy(); } catch (_) {}
+          }
+          STATE.pdf.loadedHash = hashKey;
+          STATE.pdf.doc = pdfDoc;
+          setViewerMode("pdf");
+          renderPdfPage(STATE.pdf.pageNum);
+        } catch (_) {
+          if (STATE.pdf.loadSeq === loadSeq) {
+            showPdfEmbedFallback();
+          }
+        }
+      }
+
+      function refreshDocumentViewer({ resetPage = false } = {}) {
         const normalizedMime = String(STATE.mimeType || "").trim().toLowerCase();
         const isImg = SAFE_IMAGE_MIMES.has(normalizedMime);
         const isPdf = normalizedMime === "application/pdf";
-        const pdfControls = document.getElementById("pdf-page-controls");
-        const pdfWrap = document.getElementById("pdf-stage-wrapper");
-        const pdfEmbed = document.getElementById("pdf-embed-frame");
-        const imgWrap = document.getElementById("image-wrapper");
         const imgEl = document.getElementById("source-doc-image");
-        const emptyEl = document.getElementById("empty-doc-notice");
         const viewerTitle = document.getElementById("viewer-header-title");
         const viewerSub = document.getElementById("viewer-subtitle");
         const navTab1 = document.getElementById("nav-tab-1");
@@ -3055,21 +3102,12 @@
         }
 
         if (!STATE.docB64 || (!isImg && !isPdf)) {
-          if (pdfControls) pdfControls.style.display = "none";
-          if (pdfWrap) pdfWrap.style.display = "none";
-          if (pdfEmbed) pdfEmbed.style.display = "none";
-          if (imgWrap) imgWrap.style.display = "none";
-          if (emptyEl) emptyEl.style.display = "flex";
+          setViewerMode("empty");
           return;
         }
 
-        if (emptyEl) emptyEl.style.display = "none";
-
         if (isImg) {
-          if (pdfControls) pdfControls.style.display = "none";
-          if (pdfWrap) pdfWrap.style.display = "none";
-          if (pdfEmbed) pdfEmbed.style.display = "none";
-          if (imgWrap) imgWrap.style.display = "flex";
+          setViewerMode("image");
           if (imgEl) {
             imgEl.src = `data:${normalizedMime};base64,${STATE.docB64}`;
             imgEl.style.transform = `scale(${STATE.image.scale})`;
@@ -3078,60 +3116,19 @@
         }
 
         // PDF Mode
-        if (imgWrap) imgWrap.style.display = "none";
-        if (pdfEmbed) pdfEmbed.style.display = "none";
-        if (pdfControls) pdfControls.style.display = "inline-flex";
-        if (pdfWrap) pdfWrap.style.display = "flex";
-
+        setViewerMode("pdf");
         const hashKey = `${STATE.docB64.length}:${STATE.docB64.slice(0, 48)}:${STATE.docB64.slice(-48)}`;
         if (STATE.pdf.loadedHash === hashKey && STATE.pdf.doc) {
           renderPdfPage(resetPage ? 1 : STATE.pdf.pageNum);
           return;
         }
         if (resetPage) STATE.pdf.pageNum = 1;
-        const loadSeq = (STATE.pdf.loadSeq || 0) + 1;
-        STATE.pdf.loadSeq = loadSeq;
-
-        try {
-          if (typeof pdfjsLib !== "undefined") {
-            if (pdfjsLib.GlobalWorkerOptions && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
-              pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
-            }
-            const binary = atob(STATE.docB64);
-            const bytes = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i++) {
-              bytes[i] = binary.charCodeAt(i);
-            }
-            pdfjsLib.getDocument({ data: bytes }).promise.then((pdfDoc) => {
-              if (STATE.pdf.loadSeq !== loadSeq || String(STATE.mimeType || "").trim().toLowerCase() !== "application/pdf") {
-                try { pdfDoc.destroy(); } catch (_) {}
-                return;
-              }
-              const oldDoc = STATE.pdf.doc;
-              if (oldDoc && oldDoc !== pdfDoc) {
-                try { oldDoc.destroy(); } catch (_) {}
-              }
-              STATE.pdf.loadedHash = hashKey;
-              STATE.pdf.doc = pdfDoc;
-              if (pdfEmbed) pdfEmbed.style.display = "none";
-              if (pdfWrap) pdfWrap.style.display = "flex";
-              renderPdfPage(STATE.pdf.pageNum);
-            }).catch(() => {
-              if (STATE.pdf.loadSeq === loadSeq) {
-                showPdfEmbedFallback();
-              }
-            });
-          } else {
-            showPdfEmbedFallback();
-          }
-        } catch (_) {
-          showPdfEmbedFallback();
-        }
+        loadPdfDocument(hashKey);
       }
 
       window.__onPdfJsReady = () => {
         if (!isSafeImageMime(STATE.mimeType) && String(STATE.mimeType || "").trim().toLowerCase() === "application/pdf" && STATE.docB64) {
-          refreshDocumentViewer(false);
+          refreshDocumentViewer({ resetPage: false });
         }
       };
 
@@ -3267,6 +3264,60 @@
         `;
       }
 
+      function resolveJudgeCell(jr, fe, jid) {
+        if (fe) {
+          const verdict = String(fe.verdict || "FAIL").trim().toUpperCase();
+          const syn = String(fe.syntactic_check || "FAIL").trim().toUpperCase();
+          const gnd = String(fe.grounding_check || "FAIL").trim().toUpperCase();
+          const sub = (syn === "PASS" || syn === "FAIL") && (gnd === "PASS" || gnd === "FAIL")
+            ? `S:${syn[0]} G:${gnd[0]}`
+            : String(fe.failure_mode || "NONE");
+          const justification = fe.justification || "";
+          const isDissent = verdict !== "PASS" && Boolean(justification);
+          const note = isDissent ? `[${jid}] ${justification}` : justification;
+          return {
+            kind: "eval",
+            verdict,
+            sub,
+            note,
+            isDissent,
+            partial: syn !== gnd,
+            glyph: verdict === "PASS" ? "P" : "F"
+          };
+        }
+        if (jr?.error) {
+          return {
+            kind: "error",
+            verdict: "ERR",
+            sub: "QUORUM_ERR",
+            note: jr.error,
+            isDissent: false,
+            partial: false,
+            glyph: "E"
+          };
+        }
+        if (jr) {
+          return {
+            kind: "omitted",
+            verdict: "FAIL",
+            sub: "MISSING_VALUE",
+            note: `[${jid}] Field omitted from judge output.`,
+            isDissent: false,
+            partial: false,
+            glyph: "M"
+          };
+        }
+        return {
+          kind: "missing",
+          verdict: "N/A",
+          sub: "NO_REPORT",
+          note: "No individual judge report recorded.",
+          isDissent: false,
+          partial: false,
+          glyph: "-"
+        };
+      }
+
       function inspectJudgeCell(fieldName, judgeIdx) {
         const titleEl = document.getElementById("inspector-cell-title");
         const bodyEl = document.getElementById("inspector-cell-body");
@@ -3277,26 +3328,31 @@
         const jid = `judge_${judgeIdx}`;
         const jr = judgeReports.find((r) => r && r.judge_id === jid);
         const fe = findJudgeFieldEval(jr, fieldName);
+        const cell = resolveJudgeCell(jr, fe, jid);
         const c = (STATE.report.consensus_breakdown || {})[fieldName] || {};
 
         titleEl.textContent = `${fieldName} | Judge #${judgeIdx}`;
-        if (fe) {
+        if (cell.kind === "eval") {
           const corr = fe.proposed_correction !== null && fe.proposed_correction !== undefined
             ? ` | Proposed correction: ${JSON.stringify(fe.proposed_correction)}`
             : "";
           bodyEl.textContent = ` -- [${fe.verdict} | Syn:${fe.syntactic_check} | Gnd:${fe.grounding_check} | Mode:${fe.failure_mode}] ${fe.justification}${corr}`;
           const secsLabel = formatSeconds(jr.execution_time_seconds);
           metaEl.textContent = secsLabel ? `${secsLabel} | ${jr.model_name || ""}` : (jr.model_name || "");
-        } else if (jr?.error) {
-          bodyEl.textContent = ` -- Quorum error: ${jr.error}`;
+          return;
+        }
+        if (cell.kind === "error") {
+          bodyEl.textContent = ` -- Quorum error: ${cell.note}`;
           metaEl.textContent = "Error";
-        } else if (jr) {
+          return;
+        }
+        if (cell.kind === "omitted") {
           bodyEl.textContent = " -- [FAIL | Mode:MISSING_VALUE] Field omitted from judge output.";
           metaEl.textContent = jr.model_name || STATE.report.judge_model || "";
-        } else {
-          bodyEl.textContent = ` -- No individual judge report recorded. Consensus status: ${c.status || "N/A"} (${c.agreement_ratio || ""})`;
-          metaEl.textContent = STATE.report.judge_model || "";
+          return;
         }
+        bodyEl.textContent = ` -- ${cell.note} Consensus status: ${c.status || "N/A"} (${c.agreement_ratio || ""})`;
+        metaEl.textContent = STATE.report.judge_model || "";
       }
 
       function renderJudgeHeatmap() {
@@ -3353,20 +3409,7 @@
             const jid = `judge_${j}`;
             const jr = judgeById.get(jid);
             const fe = evalsById.get(jid)?.get(fn) || null;
-            let verdict = "N/A";
-            let partial = false;
-            let glyph = "-";
-            if (fe) {
-              verdict = String(fe.verdict || "FAIL").trim().toUpperCase();
-              partial = (String(fe.syntactic_check).trim().toUpperCase() !== String(fe.grounding_check).trim().toUpperCase());
-              glyph = verdict === "PASS" ? "P" : "F";
-            } else if (jr?.error) {
-              verdict = "ERR";
-              glyph = "E";
-            } else if (jr) {
-              verdict = "FAIL";
-              glyph = "M";
-            }
+            const { verdict, partial, glyph } = resolveJudgeCell(jr, fe, jid);
 
             if (verdict === "PASS") passCount++;
             else if (verdict !== "N/A") failCount++;
@@ -3950,11 +3993,13 @@
       /* =========================================================================
        * 8. INCREMENTAL STATE RECONCILER FOR NEW PDF RUNS & LIVE SSE STREAMING
        * ========================================================================= */
-      function reRenderDomTablesAndKpis() {
-        const r = STATE.report || {};
-        const rub = STATE.rubric || {};
+      function setTextById(id, val) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = String(val);
+      }
+
+      function renderTelemetryAndModels(r, rub, reqJudges) {
         const quorum = r.quorum_metadata || {};
-        const reqJudges = Number(quorum.requested_judges ?? 5);
         const succJudges = Number(quorum.successful_judges ?? reqJudges);
         const extractorModel = r.extractor_model || "gemini-3.8-flash";
         const judgeModel = r.judge_model || "gemini-3.8-flash";
@@ -3968,36 +4013,31 @@
         const contestedFields = Number(r.contested_field_count ?? 0);
         const rejectedFields = Number(r.rejected_field_count ?? 0);
 
-        const setTxt = (id, val) => {
-          const el = document.getElementById(id);
-          if (el) el.textContent = String(val);
-        };
-
         const isImgMode = isSafeImageMime(STATE.mimeType);
         document.title = `${docType} -- ${isImgMode ? "Multi-Agent Image Extraction & Consensus Evaluator" : "Multi-Agent PDF Extraction & Consensus Evaluator"}`;
-        setTxt("brand-doc-subtitle", `${docType} | Rubric v${rubricVer}`);
-        setTxt("meta-doc-type", docType);
-        setTxt("meta-extractor", `${extractorModel} (budget:0)`);
-        setTxt("meta-judges", `${succJudges}/${reqJudges}x ${judgeModel}`);
-        setTxt("meta-rubric-ver", `v${rubricVer}`);
-        setTxt("meta-thinking", `${thinkingBudget} tokens`);
-        setTxt("meta-timestamp", ts);
+        setTextById("brand-doc-subtitle", `${docType} | Rubric v${rubricVer}`);
+        setTextById("meta-doc-type", docType);
+        setTextById("meta-extractor", `${extractorModel} (budget:0)`);
+        setTextById("meta-judges", `${succJudges}/${reqJudges}x ${judgeModel}`);
+        setTextById("meta-rubric-ver", `v${rubricVer}`);
+        setTextById("meta-thinking", `${thinkingBudget} tokens`);
+        setTextById("meta-timestamp", ts);
 
-        setTxt("kpi-total", totalFields);
-        setTxt("kpi-accepted", acceptedFields);
-        setTxt("kpi-contested", contestedFields);
-        setTxt("kpi-rejected", rejectedFields);
+        setTextById("kpi-total", totalFields);
+        setTextById("kpi-accepted", acceptedFields);
+        setTextById("kpi-contested", contestedFields);
+        setTextById("kpi-rejected", rejectedFields);
 
-        setTxt("diag-extractor-model", extractorModel);
+        setTextById("diag-extractor-model", extractorModel);
         const displayMime = String(STATE.mimeType || "").trim().toLowerCase() || "application/pdf";
-        setTxt("diag-modality", isImgMode
+        setTextById("diag-modality", isImgMode
           ? `Multimodal Inline Image (${displayMime})`
           : `Multimodal Inline PDF (${displayMime === "application/pdf" ? displayMime : "application/octet-stream"})`);
-        setTxt("diag-field-count", `${totalFields} attributes`);
-        setTxt("heatmap-quorum-label", `${succJudges}/${reqJudges}x ${judgeModel}`);
-        setTxt("judge-budget-label", `Thinking: ${thinkingBudget} tok`);
-        setTxt("consensus-quorum-label", `k / ${reqJudges} passes`);
-        setTxt("accepted-payload-count", `${acceptedFields} fields auto-accepted`);
+        setTextById("diag-field-count", `${totalFields} attributes`);
+        setTextById("heatmap-quorum-label", `${succJudges}/${reqJudges}x ${judgeModel}`);
+        setTextById("judge-budget-label", `Thinking: ${thinkingBudget} tok`);
+        setTextById("consensus-quorum-label", `k / ${reqJudges} passes`);
+        setTextById("accepted-payload-count", `${acceptedFields} fields auto-accepted`);
 
         if (!userEditedModels) {
           const extEl = document.getElementById("model-extractor-input");
@@ -4020,7 +4060,7 @@
         if (datalistEl) {
           datalistEl.innerHTML = STATE.availableModels.map((m) => `<option value="${escHtml(m)}"></option>`).join("");
         }
-        setTxt("available-models-caption", `Run Command Preview (${STATE.availableModels.length} models suggested | any custom model ID supported)`);
+        setTextById("available-models-caption", `Run Command Preview (${STATE.availableModels.length} models suggested | any custom model ID supported)`);
         updateCommandBuilder();
 
         const candPre = document.getElementById("candidate-extraction-json");
@@ -4030,199 +4070,194 @@
         const fullAuditStr = JSON.stringify(r, null, 2);
         const auditPre = document.getElementById("full-audit-json");
         if (auditPre) auditPre.textContent = fullAuditStr;
-        setTxt("audit-bytes-label", `${fullAuditStr.length.toLocaleString()} bytes | UTF-8`);
-
-        // Extracted Field Breakdown Table (Tab 2)
-        const extBody = document.getElementById("extracted-fields-tbody");
-        if (extBody) {
-          const candObj = r.candidate_extraction || {};
-          const consMap = r.consensus_breakdown || {};
-          const candEntries = Object.entries(candObj);
-          extBody.innerHTML = candEntries.length === 0
-            ? `<tr><td colspan="4" class="empty-cell">No candidate attributes extracted.</td></tr>`
-            : candEntries.map(([fn, val]) => {
-                let dtype = "string";
-                let preview = "";
-                if (val && typeof val === "object" && !Array.isArray(val)) {
-                  dtype = `object (${Object.keys(val).length} keys)`;
-                  preview = JSON.stringify(val);
-                } else if (Array.isArray(val)) {
-                  dtype = `array (${val.length} items)`;
-                  preview = JSON.stringify(val);
-                } else if (typeof val === "boolean") {
-                  dtype = "boolean";
-                  preview = String(val);
-                } else if (typeof val === "number") {
-                  dtype = "number";
-                  preview = String(val);
-                } else if (val === null || val === undefined) {
-                  dtype = "null";
-                  preview = "null";
-                } else {
-                  const s = String(val);
-                  dtype = `string (${s.length} ch)`;
-                  preview = s;
-                }
-                const c = consMap[fn] || {};
-                const st = String(c.status || "CANDIDATE");
-                const ratio = String(c.agreement_ratio || "").split(" ")[0];
-                const pillTxt = ratio ? `${st} | ${ratio}` : st;
-                const cls = statusPillClass(st);
-                return `<tr><td class="mono-key">${escHtml(fn)}</td><td class="mono-cell muted-cell">${escHtml(dtype)}</td><td class="mono-cell code-cell">${escHtml(preview)}</td><td><span class="status-pill ${cls}">${escHtml(pillTxt)}</span></td></tr>`;
-              }).join("");
-          applyTableFilter("extracted-filter-input", "#extracted-fields-tbody tr");
-        }
-
-        // Rubric Table
-        const rubricBody = document.getElementById("rubric-table-body");
-        const criteria = rub.extraction_criteria || [];
-        if (rubricBody) {
-          if (criteria.length > 0) {
-            setTxt("rubric-count-subtitle", `${criteria.length} target extraction & grounding rules`);
-            rubricBody.innerHTML = criteria.map((c) => {
-              const syn = c.syntactic_rules || {};
-              const sem = c.semantic_grounding_rules || {};
-              const parts = [`${escHtml(syn.type || "string")} | ${syn.required === false ? "opt" : "req"}`];
-              if (syn.format_regex) parts.push(`/${escHtml(syn.format_regex)}/`);
-              if (Array.isArray(syn.expected_subfields)) parts.push(`[${syn.expected_subfields.map(escHtml).join(", ")}]`);
-              if (Array.isArray(syn.enum_values)) parts.push(`enum:[${syn.enum_values.map(escHtml).join(", ")}]`);
-              if (syn.value_range && typeof syn.value_range === "object") {
-                parts.push(`range:[${escHtml(syn.value_range.min ?? "")}..${escHtml(syn.value_range.max ?? "")}]`);
-              }
-              if (c.field_type || syn.field_type) parts.push(escHtml(c.field_type || syn.field_type));
-              const bbox = c.bounding_box || syn.bounding_box;
-              if (Array.isArray(bbox)) parts.push(`roi:[${bbox.map(escHtml).join(", ")}]`);
-              const fms = (sem.failure_modes || []).map((fm) => `<span class="fm-token">${escHtml(fm)}</span>`).join(" ");
-              return `
-                <tr>
-                  <td class="mono-key">${escHtml(c.field_name)}</td>
-                  <td class="mono-cell">${parts.join("<br/>")}</td>
-                  <td class="mono-cell">${escHtml(sem.source_section || "--")}</td>
-                  <td><div>${escHtml(sem.verification_criteria || "")}</div>${fms ? `<div class="fm-token-row">${fms}</div>` : ""}</td>
-                </tr>
-              `;
-            }).join("");
-          } else {
-            const keys = Object.keys(r.consensus_breakdown || r.candidate_extraction || {});
-            setTxt("rubric-count-subtitle", `${keys.length} target fields`);
-            rubricBody.innerHTML = keys.length
-              ? keys.map((k) => `<tr><td class="mono-key">${escHtml(k)}</td><td class="mono-cell">dynamic</td><td class="mono-cell">Document</td><td class="muted-cell">Derived from loaded report schema</td></tr>`).join("")
-              : `<tr><td colspan="4" class="empty-cell">No rubric specifications loaded.</td></tr>`;
-          }
-          applyTableFilter("rubric-filter-input", "#rubric-table-body tr");
-        }
-
-        // Judge Matrix Table
-        const judgeTable = document.getElementById("judge-matrix-table");
-        if (judgeTable) {
-          const consensus = r.consensus_breakdown || {};
-          const judgeReports = r.judge_reports || [];
-          const { byId: judgeById, evalsById } = buildJudgeIndex(judgeReports);
-          const cols = Math.max(reqJudges, judgeReports.length, 1);
-          const ths = Array.from({ length: cols }, (_, i) => `<th class="mono-th">Judge #${i + 1}</th>`).join("");
-          const fNames = Object.keys(consensus);
-          const rows = fNames.length === 0
-            ? `<tr><td colspan="${cols + 3}" class="empty-cell">No judge evaluations recorded.</td></tr>`
-            : fNames.map((fn) => {
-                const c = consensus[fn] || {};
-                let note = "";
-                const jCells = Array.from({ length: cols }, (_, idx) => {
-                  const j = idx + 1;
-                  const jid = `judge_${j}`;
-                  const jr = judgeById.get(jid);
-                  const fe = evalsById.get(jid)?.get(fn) || null;
-                  let verdict = "N/A", sub = "NO_REPORT";
-                  if (fe) {
-                    verdict = String(fe.verdict || "FAIL").trim().toUpperCase();
-                    const s = String(fe.syntactic_check || "FAIL").trim().toUpperCase();
-                    const g = String(fe.grounding_check || "FAIL").trim().toUpperCase();
-                    sub = (s === "PASS" || s === "FAIL") && (g === "PASS" || g === "FAIL")
-                      ? `S:${s[0]} G:${g[0]}`
-                      : String(fe.failure_mode || "NONE");
-                    if (!note && fe.justification) note = fe.justification;
-                    if (verdict !== "PASS" && fe.justification) note = `[${jid}] ${fe.justification}`;
-                  } else if (jr?.error) {
-                    verdict = "ERR";
-                    sub = "QUORUM_ERR";
-                    if (!note) note = jr.error;
-                  } else if (jr) {
-                    verdict = "FAIL";
-                    sub = "MISSING_VALUE";
-                    if (!note) note = `[${jid}] Field omitted from judge output.`;
-                  } else if (!note) {
-                    note = "No individual judge report recorded.";
-                  }
-                  const cls = statusPillClass(verdict === "ERR" ? "FAIL" : verdict);
-                  return `<td class="mono-cell judge-verdict-cell" tabindex="0" role="button" data-field="${escHtml(fn)}" data-judge="${j}"><span class="status-pill ${cls}">${escHtml(verdict)}</span><span class="verdict-sub">${escHtml(sub)}</span></td>`;
-                }).join("");
-                return `<tr class="judge-matrix-row" data-field="${escHtml(fn)}"><td class="mono-key">${escHtml(fn)}</td>${jCells}<td class="mono-cell">${escHtml(c.agreement_ratio || "")}</td><td class="note-cell">${escHtml(note)}</td></tr>`;
-              }).join("");
-          judgeTable.innerHTML = `<thead><tr><th>Field</th>${ths}<th class="mono-th">Ratio</th><th>Primary Citation / Dissent</th></tr></thead><tbody id="judge-matrix-tbody">${rows}</tbody>`;
-          bindJudgeMatrixRowClicks();
-          applyTableFilter("judge-filter-input", "#judge-matrix-tbody tr");
-        }
-
-        // Consensus Table
-        const consBody = document.getElementById("consensus-table-body");
-        if (consBody) {
-          const entries = Object.entries(r.consensus_breakdown || {});
-          consBody.innerHTML = entries.length === 0
-            ? `<tr><td colspan="5" class="empty-cell">No consensus breakdown records available.</td></tr>`
-            : entries.map(([fn, c]) => {
-                const cls = statusPillClass(c.status);
-                return `<tr><td class="mono-key">${escHtml(fn)}</td><td class="mono-cell">${escHtml(c.agreement_ratio || "")}</td><td><span class="status-pill ${cls}">${escHtml(c.status || "")}</span></td><td class="mono-cell muted-cell">${escHtml(c.confidence_band || "")}</td><td class="mono-cell">${escHtml(c.routing_action || "")}</td></tr>`;
-              }).join("");
-          applyTableFilter("consensus-filter-input", "#consensus-table-body tr");
-        }
-
-        // Exceptions Ledger
-        const excContainer = document.getElementById("exceptions-container");
-        const excs = r.exceptions || [];
-        setTxt("exceptions-count-badge", `${excs.length} flagged`);
-        if (excContainer) {
-          excContainer.innerHTML = excs.length === 0
-            ? `<div class="ledger-empty"><span class="status-pill state-emerald">NOMINAL</span> Zero contested or rejected fields. All target attributes cleared consensus routing.</div>`
-            : excs.map((exc) => {
-                const cls = statusPillClass(exc.status);
-                const fms = (exc.failure_modes || []).map((m) => `<span class="fm-token">${escHtml(m)}</span>`).join(" ") || `<span class="muted-cell">NONE</span>`;
-                const diss = (exc.dissent_reasons || []).map((d) => `<li>${escHtml(d)}</li>`).join("");
-                const corr = (exc.proposed_corrections && exc.proposed_corrections.length)
-                  ? `<div class="ledger-meta"><span>Proposed Overturn:</span> <code>${escHtml(JSON.stringify(exc.proposed_corrections))}</code></div>`
-                  : "";
-                return `
-                  <div class="ledger-row">
-                    <div class="ledger-row-top">
-                      <span class="mono-key">${escHtml(exc.field_name)}</span>
-                      <span class="status-pill ${cls}">${escHtml(exc.status)} | ${escHtml(exc.agreement_ratio || "")}</span>
-                    </div>
-                    <div class="ledger-meta"><span>Candidate:</span> <code>${escHtml(JSON.stringify(exc.candidate_value))}</code></div>
-                    <div class="ledger-meta"><span>Failure Modes:</span> ${fms}</div>
-                    <div class="ledger-meta"><span>Routing:</span> <span class="mono-cell">${escHtml(exc.recommended_routing || "")}</span></div>
-                    ${corr}
-                    ${diss ? `<ul class="ledger-list">${diss}</ul>` : ""}
-                  </div>
-                `;
-              }).join("");
-        }
-
-        // Audit Trail Table
-        const auditBody = document.getElementById("audit-trail-tbody");
-        if (auditBody) {
-          const audit = r.audit_trail || [];
-          auditBody.innerHTML = audit.length === 0
-            ? `<tr><td colspan="6" class="empty-cell">No provenance audit trail entries available.</td></tr>`
-            : audit.map((item) => {
-                const cls = statusPillClass(item.status);
-                const fms = (item.failure_modes || []).map((m) => `<span class="fm-token">${escHtml(m)}</span>`).join(" ") || "--";
-                const diss = (item.dissent_reasons || []).length
-                  ? item.dissent_reasons.map(escHtml).join("; ")
-                  : "Verified across active judge quorum";
-                return `<tr><td class="mono-key">${escHtml(item.field_name)}</td><td class="mono-cell code-cell">${escHtml(JSON.stringify(item.candidate_value))}</td><td><span class="status-pill ${cls}">${escHtml(item.status)}</span></td><td class="mono-cell">${Number(item.agreement_count ?? 0)} / ${Number(item.total_judges ?? 5)}</td><td class="mono-cell">${fms}</td><td class="note-cell">${diss}</td></tr>`;
-              }).join("");
-        }
+        setTextById("audit-bytes-label", `${fullAuditStr.length.toLocaleString()} bytes | UTF-8`);
       }
 
-      /* Public API for Incremental Updates & SSE without Resetting Viewport/Scroll/Camera */
+      function describeExtractedValue(val) {
+        if (val && typeof val === "object" && !Array.isArray(val)) {
+          return { dtype: `object (${Object.keys(val).length} keys)`, preview: JSON.stringify(val) };
+        }
+        if (Array.isArray(val)) {
+          return { dtype: `array (${val.length} items)`, preview: JSON.stringify(val) };
+        }
+        if (typeof val === "boolean") return { dtype: "boolean", preview: String(val) };
+        if (typeof val === "number") return { dtype: "number", preview: String(val) };
+        if (val === null || val === undefined) return { dtype: "null", preview: "null" };
+        const s = String(val);
+        return { dtype: `string (${s.length} ch)`, preview: s };
+      }
+
+      function renderExtractedFieldsTable(r) {
+        const extBody = document.getElementById("extracted-fields-tbody");
+        if (!extBody) return;
+
+        const candEntries = Object.entries(r.candidate_extraction || {});
+        const consMap = r.consensus_breakdown || {};
+        extBody.innerHTML = candEntries.length === 0
+          ? `<tr><td colspan="4" class="empty-cell">No candidate attributes extracted.</td></tr>`
+          : candEntries.map(([fn, val]) => {
+              const { dtype, preview } = describeExtractedValue(val);
+              const c = consMap[fn] || {};
+              const st = String(c.status || "CANDIDATE");
+              const ratio = String(c.agreement_ratio || "").split(" ")[0];
+              const pillTxt = ratio ? `${st} | ${ratio}` : st;
+              const cls = statusPillClass(st);
+              return `<tr><td class="mono-key">${escHtml(fn)}</td><td class="mono-cell muted-cell">${escHtml(dtype)}</td><td class="mono-cell code-cell">${escHtml(preview)}</td><td><span class="status-pill ${cls}">${escHtml(pillTxt)}</span></td></tr>`;
+            }).join("");
+        applyTableFilter("extracted-filter-input", "#extracted-fields-tbody tr");
+      }
+
+      function renderRubricTable(r, rub) {
+        const rubricBody = document.getElementById("rubric-table-body");
+        if (!rubricBody) return;
+
+        const criteria = rub.extraction_criteria || [];
+        if (criteria.length > 0) {
+          setTextById("rubric-count-subtitle", `${criteria.length} target extraction & grounding rules`);
+          rubricBody.innerHTML = criteria.map((c) => {
+            const syn = c.syntactic_rules || {};
+            const sem = c.semantic_grounding_rules || {};
+            const parts = [`${escHtml(syn.type || "string")} | ${syn.required === false ? "opt" : "req"}`];
+            if (syn.format_regex) parts.push(`/${escHtml(syn.format_regex)}/`);
+            if (Array.isArray(syn.expected_subfields)) parts.push(`[${syn.expected_subfields.map(escHtml).join(", ")}]`);
+            if (Array.isArray(syn.enum_values)) parts.push(`enum:[${syn.enum_values.map(escHtml).join(", ")}]`);
+            if (syn.value_range && typeof syn.value_range === "object") {
+              parts.push(`range:[${escHtml(syn.value_range.min ?? "")}..${escHtml(syn.value_range.max ?? "")}]`);
+            }
+            if (c.field_type || syn.field_type) parts.push(escHtml(c.field_type || syn.field_type));
+            const bbox = c.bounding_box || syn.bounding_box;
+            if (Array.isArray(bbox)) parts.push(`roi:[${bbox.map(escHtml).join(", ")}]`);
+            const fms = (sem.failure_modes || []).map((fm) => `<span class="fm-token">${escHtml(fm)}</span>`).join(" ");
+            return `
+              <tr>
+                <td class="mono-key">${escHtml(c.field_name)}</td>
+                <td class="mono-cell">${parts.join("<br/>")}</td>
+                <td class="mono-cell">${escHtml(sem.source_section || "--")}</td>
+                <td><div>${escHtml(sem.verification_criteria || "")}</div>${fms ? `<div class="fm-token-row">${fms}</div>` : ""}</td>
+              </tr>
+            `;
+          }).join("");
+        } else {
+          const keys = Object.keys(r.consensus_breakdown || r.candidate_extraction || {});
+          setTextById("rubric-count-subtitle", `${keys.length} target fields`);
+          rubricBody.innerHTML = keys.length
+            ? keys.map((k) => `<tr><td class="mono-key">${escHtml(k)}</td><td class="mono-cell">dynamic</td><td class="mono-cell">Document</td><td class="muted-cell">Derived from loaded report schema</td></tr>`).join("")
+            : `<tr><td colspan="4" class="empty-cell">No rubric specifications loaded.</td></tr>`;
+        }
+        applyTableFilter("rubric-filter-input", "#rubric-table-body tr");
+      }
+
+      function renderJudgeMatrixTable(r, reqJudges) {
+        const judgeTable = document.getElementById("judge-matrix-table");
+        if (!judgeTable) return;
+
+        const consensus = r.consensus_breakdown || {};
+        const judgeReports = r.judge_reports || [];
+        const { byId: judgeById, evalsById } = buildJudgeIndex(judgeReports);
+        const cols = Math.max(reqJudges, judgeReports.length, 1);
+        const ths = Array.from({ length: cols }, (_, i) => `<th class="mono-th">Judge #${i + 1}</th>`).join("");
+        const fNames = Object.keys(consensus);
+        const rows = fNames.length === 0
+          ? `<tr><td colspan="${cols + 3}" class="empty-cell">No judge evaluations recorded.</td></tr>`
+          : fNames.map((fn) => {
+              const c = consensus[fn] || {};
+              let note = "";
+              const jCells = Array.from({ length: cols }, (_, idx) => {
+                const j = idx + 1;
+                const jid = `judge_${j}`;
+                const jr = judgeById.get(jid);
+                const fe = evalsById.get(jid)?.get(fn) || null;
+                const cell = resolveJudgeCell(jr, fe, jid);
+                if (cell.isDissent || (!note && cell.note)) {
+                  note = cell.note;
+                }
+                const cls = statusPillClass(cell.verdict === "ERR" ? "FAIL" : cell.verdict);
+                return `<td class="mono-cell judge-verdict-cell" tabindex="0" role="button" data-field="${escHtml(fn)}" data-judge="${j}"><span class="status-pill ${cls}">${escHtml(cell.verdict)}</span><span class="verdict-sub">${escHtml(cell.sub)}</span></td>`;
+              }).join("");
+              return `<tr class="judge-matrix-row" data-field="${escHtml(fn)}"><td class="mono-key">${escHtml(fn)}</td>${jCells}<td class="mono-cell">${escHtml(c.agreement_ratio || "")}</td><td class="note-cell">${escHtml(note)}</td></tr>`;
+            }).join("");
+        judgeTable.innerHTML = `<thead><tr><th>Field</th>${ths}<th class="mono-th">Ratio</th><th>Primary Citation / Dissent</th></tr></thead><tbody id="judge-matrix-tbody">${rows}</tbody>`;
+        bindJudgeMatrixRowClicks();
+        applyTableFilter("judge-filter-input", "#judge-matrix-tbody tr");
+      }
+
+      function renderConsensusTable(r) {
+        const consBody = document.getElementById("consensus-table-body");
+        if (!consBody) return;
+
+        const entries = Object.entries(r.consensus_breakdown || {});
+        consBody.innerHTML = entries.length === 0
+          ? `<tr><td colspan="5" class="empty-cell">No consensus breakdown records available.</td></tr>`
+          : entries.map(([fn, c]) => {
+              const cls = statusPillClass(c.status);
+              return `<tr><td class="mono-key">${escHtml(fn)}</td><td class="mono-cell">${escHtml(c.agreement_ratio || "")}</td><td><span class="status-pill ${cls}">${escHtml(c.status || "")}</span></td><td class="mono-cell muted-cell">${escHtml(c.confidence_band || "")}</td><td class="mono-cell">${escHtml(c.routing_action || "")}</td></tr>`;
+            }).join("");
+        applyTableFilter("consensus-filter-input", "#consensus-table-body tr");
+      }
+
+      function renderExceptionsLedger(r) {
+        const excContainer = document.getElementById("exceptions-container");
+        const excs = r.exceptions || [];
+        setTextById("exceptions-count-badge", `${excs.length} flagged`);
+        if (!excContainer) return;
+
+        excContainer.innerHTML = excs.length === 0
+          ? `<div class="ledger-empty"><span class="status-pill state-emerald">NOMINAL</span> Zero contested or rejected fields. All target attributes cleared consensus routing.</div>`
+          : excs.map((exc) => {
+              const cls = statusPillClass(exc.status);
+              const fms = (exc.failure_modes || []).map((m) => `<span class="fm-token">${escHtml(m)}</span>`).join(" ") || `<span class="muted-cell">NONE</span>`;
+              const diss = (exc.dissent_reasons || []).map((d) => `<li>${escHtml(d)}</li>`).join("");
+              const corr = (exc.proposed_corrections && exc.proposed_corrections.length)
+                ? `<div class="ledger-meta"><span>Proposed Overturn:</span> <code>${escHtml(JSON.stringify(exc.proposed_corrections))}</code></div>`
+                : "";
+              return `
+                <div class="ledger-row">
+                  <div class="ledger-row-top">
+                    <span class="mono-key">${escHtml(exc.field_name)}</span>
+                    <span class="status-pill ${cls}">${escHtml(exc.status)} | ${escHtml(exc.agreement_ratio || "")}</span>
+                  </div>
+                  <div class="ledger-meta"><span>Candidate:</span> <code>${escHtml(JSON.stringify(exc.candidate_value))}</code></div>
+                  <div class="ledger-meta"><span>Failure Modes:</span> ${fms}</div>
+                  <div class="ledger-meta"><span>Routing:</span> <span class="mono-cell">${escHtml(exc.recommended_routing || "")}</span></div>
+                  ${corr}
+                  ${diss ? `<ul class="ledger-list">${diss}</ul>` : ""}
+                </div>
+              `;
+            }).join("");
+      }
+
+      function renderAuditTrailTable(r) {
+        const auditBody = document.getElementById("audit-trail-tbody");
+        if (!auditBody) return;
+
+        const audit = r.audit_trail || [];
+        auditBody.innerHTML = audit.length === 0
+          ? `<tr><td colspan="6" class="empty-cell">No provenance audit trail entries available.</td></tr>`
+          : audit.map((item) => {
+              const cls = statusPillClass(item.status);
+              const fms = (item.failure_modes || []).map((m) => `<span class="fm-token">${escHtml(m)}</span>`).join(" ") || "--";
+              const diss = (item.dissent_reasons || []).length
+                ? item.dissent_reasons.map(escHtml).join("; ")
+                : "Verified across active judge quorum";
+              return `<tr><td class="mono-key">${escHtml(item.field_name)}</td><td class="mono-cell code-cell">${escHtml(JSON.stringify(item.candidate_value))}</td><td><span class="status-pill ${cls}">${escHtml(item.status)}</span></td><td class="mono-cell">${Number(item.agreement_count ?? 0)} / ${Number(item.total_judges ?? 5)}</td><td class="mono-cell">${fms}</td><td class="note-cell">${diss}</td></tr>`;
+            }).join("");
+      }
+
+      function reRenderDomTablesAndKpis() {
+        const r = STATE.report || {};
+        const rub = STATE.rubric || {};
+        const reqJudges = Number((r.quorum_metadata || {}).requested_judges ?? 5);
+
+        renderTelemetryAndModels(r, rub, reqJudges);
+        renderExtractedFieldsTable(r);
+        renderRubricTable(r, rub);
+        renderJudgeMatrixTable(r, reqJudges);
+        renderConsensusTable(r);
+        renderExceptionsLedger(r);
+        renderAuditTrailTable(r);
+      }
+
+      /* Public API for Incremental Updates & SSE without Resetting Viewport/Scroll/Pan-Zoom */
       window.updateDashboardState = function updateDashboardState(patch) {
         if (!isPlainObject(patch)) return;
         let docChanged = false;
@@ -4256,7 +4291,7 @@
         }
 
         reRenderDomTablesAndKpis();
-        refreshDocumentViewer(docChanged);
+        refreshDocumentViewer({ resetPage: docChanged });
         renderAllVisualizations();
       };
 
@@ -4390,60 +4425,68 @@
       });
 
       /* Optional HTTP Server-Sent Events (SSE) & Query Report Loader (same-origin only) */
+      function loadQueryReport(rawReportUrl) {
+        if (!rawReportUrl) return;
+        const safeReportUrl = resolveSafeSameOriginUrl(rawReportUrl);
+        if (!safeReportUrl) {
+          console.warn("Blocked unsafe cross-origin or non-HTTP report URL:", rawReportUrl);
+          return;
+        }
+        fetch(safeReportUrl)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (isPlainObject(data)) {
+              window.updateDashboardState(isPlainObject(data.report) ? data : { report: data });
+            }
+          })
+          .catch(() => {});
+      }
+
+      function resolveSseCandidate(sseParam) {
+        if (sseParam === "off") return null;
+        if (sseParam) return sseParam;
+        const isHttp = window.location.protocol === "http:" || window.location.protocol === "https:";
+        return isHttp ? "/events" : null;
+      }
+
+      function connectLiveSse(sseParam, statusInd) {
+        const rawSseUrl = resolveSseCandidate(sseParam);
+        if (!rawSseUrl) return;
+        const safeSseUrl = resolveSafeSameOriginUrl(rawSseUrl);
+        if (!safeSseUrl) {
+          console.warn("Blocked unsafe cross-origin or non-HTTP SSE URL:", rawSseUrl);
+          return;
+        }
+        if (typeof EventSource === "undefined") return;
+
+        try {
+          const source = new EventSource(safeSseUrl);
+          source.onopen = () => {
+            if (!statusInd) return;
+            statusInd.setAttribute("data-live", "connected");
+            statusInd.textContent = "SSE Live Stream Connected";
+          };
+          source.onmessage = (ev) => {
+            try {
+              const payload = JSON.parse(ev.data);
+              if (isPlainObject(payload)) {
+                window.updateDashboardState(isPlainObject(payload.report) ? payload : { report: payload });
+              }
+            } catch (_) {}
+          };
+          source.onerror = () => {
+            source.close();
+            if (!statusInd) return;
+            statusInd.setAttribute("data-live", "local");
+            statusInd.textContent = "Offline / Local Bundle Ready";
+          };
+        } catch (_) {}
+      }
+
       function initLiveStreamIfAvailable() {
         const params = new URLSearchParams(window.location.search);
-        const rawReportUrl = params.get("report");
-        const sseParam = params.get("sse");
-        const statusInd = document.getElementById("live-status-indicator");
-
-        if (rawReportUrl) {
-          const safeReportUrl = resolveSafeSameOriginUrl(rawReportUrl);
-          if (safeReportUrl) {
-            fetch(safeReportUrl)
-              .then((r) => (r.ok ? r.json() : null))
-              .then((data) => {
-                if (isPlainObject(data)) {
-                  window.updateDashboardState(isPlainObject(data.report) ? data : { report: data });
-                }
-              })
-              .catch(() => {});
-          } else {
-            console.warn("Blocked unsafe cross-origin or non-HTTP report URL:", rawReportUrl);
-          }
-        }
-
-        const isHttp = window.location.protocol === "http:" || window.location.protocol === "https:";
-        const rawSseUrl = sseParam === "off" ? null : (sseParam || (isHttp ? "/events" : null));
-        const safeSseUrl = rawSseUrl ? resolveSafeSameOriginUrl(rawSseUrl) : null;
-        if (rawSseUrl && !safeSseUrl) {
-          console.warn("Blocked unsafe cross-origin or non-HTTP SSE URL:", rawSseUrl);
-        }
-        if (safeSseUrl && typeof EventSource !== "undefined") {
-          try {
-            const source = new EventSource(safeSseUrl);
-            source.onopen = () => {
-              if (statusInd) {
-                statusInd.setAttribute("data-live", "connected");
-                statusInd.textContent = "SSE Live Stream Connected";
-              }
-            };
-            source.onmessage = (ev) => {
-              try {
-                const payload = JSON.parse(ev.data);
-                if (isPlainObject(payload)) {
-                  window.updateDashboardState(isPlainObject(payload.report) ? payload : { report: payload });
-                }
-              } catch (_) {}
-            };
-            source.onerror = () => {
-              source.close();
-              if (statusInd) {
-                statusInd.setAttribute("data-live", "local");
-                statusInd.textContent = "Offline / Local Bundle Ready";
-              }
-            };
-          } catch (_) {}
-        }
+        loadQueryReport(params.get("report"));
+        connectLiveSse(params.get("sse"), document.getElementById("live-status-indicator"));
       }
 
       /* Boot Sequence */
@@ -4457,8 +4500,8 @@
 
       bindJudgeMatrixRowClicks();
       updateCommandBuilder();
-      applyThemeMode(savedMode, false);
-      refreshDocumentViewer(false);
+      applyThemeMode(savedMode, { persist: false });
+      refreshDocumentViewer({ resetPage: false });
       initLiveStreamIfAvailable();
     })();
   </script>

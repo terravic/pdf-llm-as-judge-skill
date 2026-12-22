@@ -227,44 +227,49 @@ class GeminiClient:
             )
         if self.project_id and self.oauth_token:
             # Fail closed when project/location are invalid; never fall through to direct OAuth
-            if not (
-                _PROJECT_ID_RE.fullmatch(self.project_id)
-                and _LOCATION_RE.fullmatch(self.location)
-            ):
-                return []
-            url = (
-                f"https://{self.location}-aiplatform.googleapis.com/v1beta1/"
-                f"publishers/google/models"
-            )
-            headers = {
-                "Authorization": f"Bearer {self.oauth_token}",
-                "x-goog-user-project": self.project_id,
-            }
-            resp = requests.get(
-                url, params={"pageSize": 100}, headers=headers, timeout=timeout
-            )
-            try:
-                if resp.status_code != 200:
-                    return []
-                payload = resp.json()
-            finally:
-                resp.close()
-            if not isinstance(payload, dict):
-                return []
-            pub_models = payload.get("publisherModels")
-            if not isinstance(pub_models, list):
-                return []
-            return [
-                str(item.get("name", ""))
-                for item in pub_models
-                if isinstance(item, dict) and "gemini" in str(item.get("name", "")).lower()
-            ]
+            return self._fetch_vertex_models(timeout=timeout)
         if self.oauth_token:
             return self._fetch_generativelanguage_models(
                 headers={"Authorization": f"Bearer {self.oauth_token}"},
                 timeout=timeout,
             )
         return []
+
+    def _fetch_vertex_models(self, timeout: float) -> List[str]:
+        if not (
+            self.project_id
+            and self.oauth_token
+            and _PROJECT_ID_RE.fullmatch(self.project_id)
+            and _LOCATION_RE.fullmatch(self.location)
+        ):
+            return []
+        url = (
+            f"https://{self.location}-aiplatform.googleapis.com/v1beta1/"
+            f"publishers/google/models"
+        )
+        headers = {
+            "Authorization": f"Bearer {self.oauth_token}",
+            "x-goog-user-project": self.project_id,
+        }
+        resp = requests.get(
+            url, params={"pageSize": 100}, headers=headers, timeout=timeout
+        )
+        try:
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+        finally:
+            resp.close()
+        if not isinstance(payload, dict):
+            return []
+        pub_models = payload.get("publisherModels")
+        if not isinstance(pub_models, list):
+            return []
+        return [
+            str(item.get("name", ""))
+            for item in pub_models
+            if isinstance(item, dict) and "gemini" in str(item.get("name", "")).lower()
+        ]
 
     def _fetch_generativelanguage_models(
         self,
@@ -542,25 +547,23 @@ class GeminiClient:
         if candidate.startswith("```"):
             candidate = _FENCE_OPEN_RE.sub("", candidate)
             candidate = _FENCE_CLOSE_RE.sub("", candidate).strip()
-        else:
-            fence_match = _FENCE_EXTRACT_RE.search(candidate)
-            if fence_match:
-                candidate = fence_match.group(1).strip()
+        elif (fence_match := _FENCE_EXTRACT_RE.search(candidate)) is not None:
+            candidate = fence_match.group(1).strip()
 
         try:
             return json.loads(candidate)
-        except json.JSONDecodeError as first_err:
-            decoder = json.JSONDecoder()
-            search_from = 0
-            while True:
-                brace_idx = text.find("{", search_from)
-                if brace_idx == -1:
-                    raise first_err
-                try:
-                    parsed, _ = decoder.raw_decode(text, brace_idx)
-                    return parsed
-                except json.JSONDecodeError:
-                    search_from = brace_idx + 1
+        except json.JSONDecodeError as err:
+            first_err = err
+
+        decoder = json.JSONDecoder()
+        search_from = 0
+        while (brace_idx := text.find("{", search_from)) != -1:
+            try:
+                parsed, _ = decoder.raw_decode(text, brace_idx)
+                return parsed
+            except json.JSONDecodeError:
+                search_from = brace_idx + 1
+        raise first_err
 
     def _clean_and_parse_json(self, raw_text: str) -> Dict[str, Any]:
         """Strips optional markdown fences or preamble and parses a JSON object safely."""

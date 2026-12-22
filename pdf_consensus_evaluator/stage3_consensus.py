@@ -33,6 +33,74 @@ _PADDED_SLASH_DATE_RE = re.compile(r"^(\d{2})/(\d{2})/(\d{4})$")
 _UNPADDED_SLASH_DATE_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
 _PADDED_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _UNPADDED_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+_ACCEPTED_STATUSES = (
+    StatusClassification.UNANIMOUS_PASS,
+    StatusClassification.MAJORITY_PASS,
+)
+
+
+def _format_consensus_entry(fc: FieldConsensus) -> Dict[str, Any]:
+    return {
+        "agreement_count": fc.agreement_count,
+        "total_judges": fc.total_judges,
+        "agreement_ratio": f"{fc.agreement_count}/{fc.total_judges} ({round(fc.agreement_ratio * 100)}%)",
+        "status": fc.status.value,
+        "confidence_band": fc.confidence_band,
+        "routing_action": fc.routing_action.value,
+    }
+
+
+def _format_exception_entry(fc: FieldConsensus) -> Dict[str, Any]:
+    return asdict(
+        ExceptionDetail(
+            field_name=fc.field_name,
+            status=fc.status.value,
+            candidate_value=fc.candidate_value,
+            agreement_ratio=f"{fc.agreement_count}/{fc.total_judges}",
+            failure_modes=fc.failure_modes_detected,
+            dissent_reasons=fc.dissent_reasons,
+            proposed_corrections=fc.proposed_corrections,
+            recommended_routing=fc.routing_action.value,
+        )
+    )
+
+
+def _format_audit_entry(fc: FieldConsensus) -> Dict[str, Any]:
+    return {
+        "field_name": fc.field_name,
+        "candidate_value": fc.candidate_value,
+        "status": fc.status.value,
+        "agreement_count": fc.agreement_count,
+        "total_judges": fc.total_judges,
+        "dissent_reasons": fc.dissent_reasons,
+        "failure_modes": fc.failure_modes_detected,
+        "proposed_corrections": fc.proposed_corrections,
+    }
+
+
+def _serialize_judge_reports(judge_reports: List[JudgeReport]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "judge_id": r.judge_id,
+            "model_name": r.model_name,
+            "thinking_budget": r.thinking_budget,
+            "execution_time_seconds": round(r.execution_time_seconds, 2),
+            "error": r.error,
+            "evaluations": [
+                {
+                    "field_name": ev.field_name,
+                    "syntactic_check": _enum_value(ev.syntactic_check),
+                    "grounding_check": _enum_value(ev.grounding_check),
+                    "verdict": _enum_value(ev.verdict),
+                    "failure_mode": ev.failure_mode,
+                    "justification": ev.justification,
+                    "proposed_correction": ev.proposed_correction,
+                }
+                for ev in r.evaluations
+            ],
+        }
+        for r in judge_reports
+    ]
 
 
 def _enum_value(val: Any) -> str:
@@ -317,107 +385,51 @@ class ConsensusEngine:
         resolved_thinking_budget = (
             thinking_budget if thinking_budget is not None else DEFAULT_THINKING_BUDGET
         )
+
         target_fields = [c.field_name for c in rubric.extraction_criteria]
-        # Include any extra keys present in candidate extraction
         all_field_names = list(
             dict.fromkeys(target_fields + list(candidate_extraction.keys()))
         )
-
         indexed_reports = self._index_valid_reports(judge_reports)
 
-        field_consensus_list: List[FieldConsensus] = []
-        accepted_payload: Dict[str, Any] = {}
-        exceptions: List[Dict[str, Any]] = []
-        consensus_breakdown: Dict[str, Any] = {}
-        audit_trail: List[Dict[str, Any]] = []
-
-        for field_name in all_field_names:
-            candidate_val = candidate_extraction.get(field_name)
-            fc = self._evaluate_field_indexed(
+        field_consensus_list = [
+            self._evaluate_field_indexed(
                 field_name=field_name,
-                candidate_value=candidate_val,
+                candidate_value=candidate_extraction.get(field_name),
                 indexed_reports=indexed_reports,
             )
-            field_consensus_list.append(fc)
+            for field_name in all_field_names
+        ]
 
-            consensus_breakdown[field_name] = {
-                "agreement_count": fc.agreement_count,
-                "total_judges": fc.total_judges,
-                "agreement_ratio": f"{fc.agreement_count}/{fc.total_judges} ({round(fc.agreement_ratio * 100)}%)",
-                "status": fc.status.value,
-                "confidence_band": fc.confidence_band,
-                "routing_action": fc.routing_action.value,
-            }
+        consensus_breakdown = {
+            fc.field_name: _format_consensus_entry(fc) for fc in field_consensus_list
+        }
+        accepted_payload = {
+            fc.field_name: fc.accepted_value
+            for fc in field_consensus_list
+            if fc.status in _ACCEPTED_STATUSES
+        }
+        exceptions = [
+            _format_exception_entry(fc)
+            for fc in field_consensus_list
+            if fc.status not in _ACCEPTED_STATUSES
+        ]
+        audit_trail = [_format_audit_entry(fc) for fc in field_consensus_list]
 
-            if fc.status in (StatusClassification.UNANIMOUS_PASS, StatusClassification.MAJORITY_PASS):
-                accepted_payload[field_name] = fc.accepted_value
-            else:
-                exceptions.append(
-                    asdict(
-                        ExceptionDetail(
-                            field_name=field_name,
-                            status=fc.status.value,
-                            candidate_value=candidate_val,
-                            agreement_ratio=f"{fc.agreement_count}/{fc.total_judges}",
-                            failure_modes=fc.failure_modes_detected,
-                            dissent_reasons=fc.dissent_reasons,
-                            proposed_corrections=fc.proposed_corrections,
-                            recommended_routing=fc.routing_action.value,
-                        )
-                    )
-                )
-
-            audit_trail.append({
-                "field_name": field_name,
-                "candidate_value": candidate_val,
-                "status": fc.status.value,
-                "agreement_count": fc.agreement_count,
-                "total_judges": fc.total_judges,
-                "dissent_reasons": fc.dissent_reasons,
-                "failure_modes": fc.failure_modes_detected,
-                "proposed_corrections": fc.proposed_corrections,
-            })
-
-        total_fields = len(field_consensus_list)
-        accepted_count = len(accepted_payload)
         contested_count = sum(
             1 for fc in field_consensus_list if fc.status == StatusClassification.CONTESTED
         )
         rejected_count = sum(
             1 for fc in field_consensus_list if fc.status == StatusClassification.REJECTED
         )
-
         valid_judges_count = len(indexed_reports)
 
-        judge_reports_data = [
-            {
-                "judge_id": r.judge_id,
-                "model_name": r.model_name,
-                "thinking_budget": r.thinking_budget,
-                "execution_time_seconds": round(r.execution_time_seconds, 2),
-                "error": r.error,
-                "evaluations": [
-                    {
-                        "field_name": ev.field_name,
-                        "syntactic_check": _enum_value(ev.syntactic_check),
-                        "grounding_check": _enum_value(ev.grounding_check),
-                        "verdict": _enum_value(ev.verdict),
-                        "failure_mode": ev.failure_mode,
-                        "justification": ev.justification,
-                        "proposed_correction": ev.proposed_correction,
-                    }
-                    for ev in r.evaluations
-                ],
-            }
-            for r in judge_reports
-        ]
-
-        report = PipelineReport(
+        return PipelineReport(
             document_type=rubric.document_type,
             rubric_version=rubric.rubric_version,
             timestamp=datetime.now(timezone.utc).isoformat(),
-            total_fields=total_fields,
-            accepted_field_count=accepted_count,
+            total_fields=len(field_consensus_list),
+            accepted_field_count=len(accepted_payload),
             contested_field_count=contested_count,
             rejected_field_count=rejected_count,
             quorum_metadata={
@@ -438,8 +450,6 @@ class ConsensusEngine:
             extractor_model=extractor_model,
             judge_model=resolved_judge_model,
             thinking_budget=resolved_thinking_budget,
-            judge_reports=judge_reports_data,
+            judge_reports=_serialize_judge_reports(judge_reports),
         )
-
-        return report
 
